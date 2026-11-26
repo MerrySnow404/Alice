@@ -5,8 +5,10 @@ import json
 import sqlite3
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -54,10 +56,20 @@ class DebugInnerStream:
 
 
 class ScriptedLifeLlm:
-    """Deterministic LLM for validating the LifeRuntime skeleton."""
+    """Deterministic LLM for validating the LifeRuntime skeleton.
 
-    def __init__(self) -> None:
+    Fixture file protocol (``--script-fixture``): a JSON object keyed by LLM
+    function name. Values are either one response or a list of responses.
+    Strings are returned verbatim; other JSON values are serialized with
+    ``json.dumps(..., ensure_ascii=False)``. Responses are consumed in order and
+    the last response repeats after the sequence is exhausted. Functions that
+    are absent from the fixture keep the built-in deterministic behavior.
+    """
+
+    def __init__(self, fixture: dict[str, list[str]] | None = None) -> None:
         self.life_tick_count = 0
+        self._fixture = dict(fixture or {})
+        self._fixture_index: dict[str, int] = {}
 
     def chat(self, messages, options=None):
         options = dict(options or {})
@@ -67,7 +79,11 @@ class ScriptedLifeLlm:
             function=function,
             message_count=len(messages),
             last_message=messages[-1] if messages else {},
+            fixture=function in self._fixture,
         )
+        scripted = self._fixture_response(function)
+        if scripted is not None:
+            return scripted
         if function == "life_context_compact":
             return "A compact debug timeline: the life runtime is receiving events, sensing time, and keeping unfinished threads visible."
         if function == "life_inner_stream_patch_fallback":
@@ -128,6 +144,40 @@ class ScriptedLifeLlm:
             ensure_ascii=False,
         )
 
+    def _fixture_response(self, function: str) -> str | None:
+        responses = self._fixture.get(function)
+        if not responses:
+            return None
+        index = min(self._fixture_index.get(function, 0), len(responses) - 1)
+        self._fixture_index[function] = index + 1
+        return responses[index]
+
+
+def load_script_fixture(path: str | Path) -> dict[str, list[str]]:
+    """Load the scripted fixture file protocol into per-function responses."""
+
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("script fixture must be a JSON object keyed by LLM function name")
+    fixture: dict[str, list[str]] = {}
+    for function, value in raw.items():
+        name = str(function or "").strip()
+        if not name:
+            continue
+        values = value if isinstance(value, list) else [value]
+        responses = [_encode_fixture_response(item) for item in values]
+        responses = [item for item in responses if item is not None]
+        if responses:
+            fixture[name] = responses
+    return fixture
+
+
+def _encode_fixture_response(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return None
+    return json.dumps(value, ensure_ascii=False)
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a LifeRuntime debug trace for one character.")
@@ -161,6 +211,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use the configured vector memory backend as an index. Alice-owned role memory is always real.",
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Scripted LLM, no vector memory, no QQ server, no web search daemon (no real services).",
+    )
+    parser.add_argument(
+        "--script-fixture",
+        default="",
+        help="JSON fixture of scripted LLM responses keyed by function name; implies scripted mode.",
+    )
     return parser
 
 
@@ -170,6 +230,8 @@ def main(args: argparse.Namespace | None = None) -> int:
 
     full_config = cfg.load()
     _apply_config_defaults(args, full_config)
+    script_fixture_path = str(getattr(args, "script_fixture", "") or "").strip()
+    script_fixture = load_script_fixture(script_fixture_path) if script_fixture_path else {}
     life_config = full_config.get("life_runtime", {}) if isinstance(full_config, dict) else {}
     if not isinstance(life_config, dict):
         life_config = {}
@@ -190,13 +252,20 @@ def main(args: argparse.Namespace | None = None) -> int:
             "scripted": not args.real_llm,
             "duration_seconds": args.duration_seconds,
             "ticks": args.ticks,
+            "script_fixture": script_fixture_path,
         },
     )
-    web_search_runtime = _start_web_search_runtime(full_config, out_dir=out_dir)
+    offline = bool(getattr(args, "offline", False))
+    if script_fixture:
+        lifecycle_debug.log(
+            "life_debug.script_fixture.loaded",
+            path=script_fixture_path,
+            functions={name: len(responses) for name, responses in sorted(script_fixture.items())},
+        )
+    web_search_runtime = _start_web_search_runtime(full_config, out_dir=out_dir, offline=offline)
 
     section = {
         "enabled": True,
-        "primary": True,
         "debug": True,
         "prompt_trace_dir": str(out_dir / "prompt_trace"),
         "idle_tick_seconds": 0.2,
@@ -244,18 +313,14 @@ def main(args: argparse.Namespace | None = None) -> int:
         memory_system=memory_system,
         user_name=cfg.user_name(),
         inner_stream=DebugInnerStream(out_dir / "characters" / args.character / "inner_stream.txt"),
-        inner_stream_loop=object(),
         auto_life_runtime=False,
     )
-    session.inner_stream_loop = None
 
     from kokoro.life import LifeRuntime
 
-    llm = None if args.real_llm else ScriptedLifeLlm()
+    llm = None if args.real_llm else ScriptedLifeLlm(script_fixture)
     runtime = LifeRuntime(session=session, section=section, llm=llm, root=out_dir)
     session.life_runtime = runtime
-    session.inner_stream_loop = None
-    session.autonomous_step = None
     session.event_bus = input_events.InputEventBus()
     session.event_bus.subscribe(runtime.submit)
     qq_bridge = _start_qq_bridge(args, session=session, config=full_config)
@@ -339,6 +404,8 @@ def main(args: argparse.Namespace | None = None) -> int:
         "error": error,
         "duration_seconds": float(args.duration_seconds or 0.0),
         "ticks": results,
+        "selection_phase_counts": _selection_phase_counts(results),
+        "script_fixture": script_fixture_path,
         "trace_counts": _trace_counts(trace_path),
         "trace_path": str(trace_path),
         "inner_stream": getattr(getattr(session, "inner_stream", None), "text", ""),
@@ -396,6 +463,12 @@ def _apply_config_defaults(args: argparse.Namespace, config: dict) -> None:
         args.debug_run = bool(debug.get("debug_run", True))
     if not bool(getattr(args, "qq", False)):
         args.qq = bool(debug.get("qq", qq.get("enabled", False)))
+    if bool(getattr(args, "offline", False)):
+        args.real_llm = False
+        args.real_memory = False
+        args.qq = False
+    if str(getattr(args, "script_fixture", "") or "").strip():
+        args.real_llm = False
 
 
 def _tick_result_summary(index: int, result) -> dict:
@@ -404,10 +477,16 @@ def _tick_result_summary(index: int, result) -> dict:
         "processed_events": result.processed_events,
         "patch_applied": result.patch_applied,
         "thinking_intensity": result.thinking_intensity,
+        "action_intent": result.action_intent,
+        "selection_phase": result.selection_phase,
         "action_plan": result.action_plan,
         "action_plan_status": result.action_plan_status,
         "action_plan_error": result.action_plan_error,
     }
+
+
+def _selection_phase_counts(results: list[dict]) -> dict[str, int]:
+    return dict(Counter(str(item.get("selection_phase") or "") for item in results))
 
 
 def _parse_guide_events(raw_events: list[str]) -> list[tuple[float, str]]:
@@ -448,7 +527,10 @@ def _parse_timed_text_events(raw_events: list[str]) -> list[tuple[float, str]]:
     return events
 
 
-def _start_web_search_runtime(config: dict, *, out_dir: Path):
+def _start_web_search_runtime(config: dict, *, out_dir: Path, offline: bool = False):
+    if offline:
+        lifecycle_debug.log("life_debug.transport.web_search", enabled=False, has_runtime=False, offline=True)
+        return None
     runtime = search_web_tool.start_runtime(config, root=out_dir)
     section = config.get("inner_stream_search") if isinstance(config, dict) else {}
     lifecycle_debug.log(
@@ -461,6 +543,9 @@ def _start_web_search_runtime(config: dict, *, out_dir: Path):
 
 
 def _start_qq_bridge(args: argparse.Namespace, *, session, config: dict):
+    if bool(getattr(args, "offline", False)):
+        lifecycle_debug.log("life_debug.transport.qq", enabled=False, has_runtime=False, offline=True)
+        return None
     section = config.get("qq", {}) if isinstance(config, dict) else {}
     if not isinstance(section, dict):
         section = {}
@@ -552,6 +637,8 @@ def _tick_summaries_from_trace(trace_path: Path) -> list[dict]:
                 "processed_events": record.get("processed_events"),
                 "patch_applied": record.get("patch_applied"),
                 "thinking_intensity": record.get("thinking_intensity"),
+                "has_action_intent": record.get("has_action_intent"),
+                "selection_phase": record.get("selection_phase", ""),
                 "has_action_plan": record.get("has_action_plan"),
                 "action_plan_status": record.get("action_plan_status", ""),
                 "action_plan_error": record.get("action_plan_error", ""),

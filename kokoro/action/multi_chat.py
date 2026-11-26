@@ -210,6 +210,17 @@ class MultiChatOrchestrator:
         return [self.user_name] + [self.sessions[cid].character_name for cid in self.order]
 
     def close(self) -> None:
+        for session in self.sessions.values():
+            life_runtime = getattr(session, "life_runtime", None)
+            stop = getattr(life_runtime, "stop", None)
+            if not callable(stop):
+                continue
+            try:
+                stop(wait=True, timeout=5.0)
+            except TypeError:
+                stop()
+            except Exception:
+                pass
         close = getattr(self.memory_backend, "close", None)
         if callable(close):
             close()

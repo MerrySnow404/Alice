@@ -41,6 +41,23 @@ class _NullLayer:
         return
 
 
+def _disable_life_runtime(session) -> None:
+    """Text mode answers turns directly; no autonomous LifeRuntime loop runs here."""
+
+    life_runtime = getattr(session, "life_runtime", None)
+    if life_runtime is None:
+        return
+    stop = getattr(life_runtime, "stop", None)
+    if callable(stop):
+        try:
+            stop(wait=True, timeout=5.0)
+        except TypeError:
+            stop()
+    life_runtime.enabled = False
+    session.life_runtime = None
+    print("  [life] LifeRuntime disabled for text mode (direct interaction only)")
+
+
 def get_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Alice text-only test CLI")
     parser.add_argument("--character", "-c", default="alice", help="Character id (default: alice)")
@@ -83,6 +100,7 @@ def main(args: argparse.Namespace | None = None) -> None:
         print(f"[error] Character '{args.character}' not found")
         return
 
+    _disable_life_runtime(session)
     session.load_summary()
     if args.no_memory:
         session.summary = ""

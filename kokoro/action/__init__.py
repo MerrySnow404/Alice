@@ -5,7 +5,6 @@ CORE_MODULE_NAMES: set[str] = {
     "action_policy",
     "agent_guard",
     "agent_loop",
-    "autonomous_step",
     "cli_common",
     "cli_runtime",
     "dialogue_orchestrator",

@@ -8,6 +8,7 @@ import time
 
 from kokoro.action import model as action_model
 from kokoro.action import tool_spec
+from kokoro.action.tools.qq import reply_trace
 from kokoro.core import lifecycle_debug
 
 
@@ -45,6 +46,13 @@ def prepare_message(ctx: tool_spec.ToolContext, action: action_model.Action) -> 
             recent_conversation_id=recent_conversation_id,
         )
         conversation_id = recent_conversation_id
+    trace_id = reply_trace.mark(
+        conversation_id,
+        "prepare_start",
+        message_chars=len(message),
+        requested_conversation_id=requested_conversation_id,
+        recent_conversation_id=recent_conversation_id,
+    )
     reason = str(args.get("reason") or action.reason or "llm_decided").strip()
     audit = _local_boundary_check(message=message)
     if not audit.get("blocked") and _needs_llm_audit(message):
@@ -52,13 +60,15 @@ def prepare_message(ctx: tool_spec.ToolContext, action: action_model.Action) -> 
             "send_qq_message.prepare.audit_needed",
             message_chars=len(message),
             reason=reason,
+            trace_id=trace_id,
         )
-        audit = _audit_message(ctx, message=message, reason=reason)
+        audit = _audit_message(ctx, message=message, reason=reason, trace_id=trace_id)
     elif not audit.get("blocked"):
         lifecycle_debug.log(
             "send_qq_message.prepare.fast_allowed",
             message_chars=len(message),
             reason=audit.get("reason"),
+            trace_id=trace_id,
         )
     if audit.get("blocked"):
         lifecycle_debug.log(
@@ -66,6 +76,14 @@ def prepare_message(ctx: tool_spec.ToolContext, action: action_model.Action) -> 
             message=message,
             reason=reason,
             audit=audit,
+            trace_id=trace_id,
+        )
+        reply_trace.mark(
+            conversation_id,
+            "blocked",
+            trace_id=trace_id,
+            reason=reason,
+            block_type=str(audit.get("block_type") or ""),
         )
         message = ""
         reason = f"blocked_by_send_audit: {audit.get('reason') or 'message did not match current scene'}"
@@ -75,6 +93,14 @@ def prepare_message(ctx: tool_spec.ToolContext, action: action_model.Action) -> 
             "conversation_id": conversation_id,
             "reason": reason,
         }
+    )
+    reply_trace.mark(
+        conversation_id,
+        "prepared",
+        trace_id=trace_id,
+        message_chars=len(message),
+        blocked=bool(audit.get("blocked")),
+        reason=reason,
     )
     return tool_spec.PreparedAction(
         action=action,
@@ -87,6 +113,7 @@ def prepare_message(ctx: tool_spec.ToolContext, action: action_model.Action) -> 
             "blocked": bool(audit.get("blocked")),
             "internal": internal_args,
             "prepare_elapsed_seconds": round(time.monotonic() - started, 3),
+            "trace_id": trace_id,
         },
     )
 
@@ -146,7 +173,7 @@ def _needs_llm_audit(message: str) -> bool:
     return any(marker in text for marker in risk_markers)
 
 
-def _audit_message(ctx: tool_spec.ToolContext, *, message: str, reason: str) -> dict:
+def _audit_message(ctx: tool_spec.ToolContext, *, message: str, reason: str, trace_id: str = "") -> dict:
     text = str(message or "").strip()
     if not text:
         return {"blocked": True, "reason": "empty message"}
@@ -187,14 +214,15 @@ def _audit_message(ctx: tool_spec.ToolContext, *, message: str, reason: str) -> 
                 "timeout": 5,
                 "priority": 0,
                 "bypass_priority_queue": True,
+                "trace_id": trace_id,
             },
         )
     except Exception as exc:
-        lifecycle_debug.log("send_qq_message.prepare.audit_error", error=str(exc))
+        lifecycle_debug.log("send_qq_message.prepare.audit_error", error=str(exc), trace_id=trace_id)
         return {"blocked": False, "reason": "audit error"}
     data = _extract_json_object(raw)
     if not isinstance(data, dict):
-        lifecycle_debug.log("send_qq_message.prepare.audit_parse_failed", raw=raw)
+        lifecycle_debug.log("send_qq_message.prepare.audit_parse_failed", raw=raw, trace_id=trace_id)
         return {"blocked": False, "reason": "audit parse failed"}
     allow = bool(data.get("allow"))
     block_type = str(data.get("block_type") or "none").strip()

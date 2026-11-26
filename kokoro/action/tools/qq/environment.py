@@ -22,6 +22,7 @@ from kokoro.core import memory as memory_mod
 from kokoro.core import prompts
 from kokoro.core import token_usage
 from kokoro.action.tools.qq import media as qq_media
+from kokoro.action.tools.qq import reply_trace
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +234,7 @@ class QQEnvironment:
                 "message_type": packet.message_type,
                 "label": packet.label,
                 "unread_count": packet.unread_count,
+                "trace_id": reply_trace.current(packet.conversation_id),
             },
             priority=priority,
             lifetime="session",

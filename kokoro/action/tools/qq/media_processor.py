@@ -137,7 +137,9 @@ class QQImageProcessor:
                     )
 
     def _maybe_save(self, understood: QQImageUnderstanding, metadata: dict) -> None:
-        _debug_log("save_decision_start", path=understood.local_path, kind=understood.kind)
+        _debug_log("save_decision_start", path=understood.local_path, kind=understood.kind,
+                   backend=understood.vision_backend or "default",
+                   model=understood.vision_model or "default")
         if not self._is_collectible_sticker(understood):
             _debug_log("save_skip", reason="not_collectible_kind", kind=understood.kind)
             return

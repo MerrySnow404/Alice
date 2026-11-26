@@ -1,0 +1,74 @@
+{
+  "description": "Scripted LLM fixtures for scripts/run_life_runtime_debug.py --script-fixture. The runner owns the protocol; the test agent only runs these files and reads the outputs.",
+  "protocol": {
+    "schema": "JSON object keyed by LLM function name. Value is one response or a list of responses. Strings are returned verbatim; other JSON values are serialized. Responses are consumed in order; the last response repeats.",
+    "functions": [
+      "life_tick",
+      "life_tool_select",
+      "life_context_compact",
+      "life_inner_stream_patch_fallback",
+      "life_tick_json_repair"
+    ],
+    "run_example": "python cli.py --output-mode life-debug -c lerwa --duration-seconds 0.8 --offline --script-fixture tests/fixtures/life_debug/<file> --out-dir test_runs/<name>",
+    "note": "--script-fixture implies scripted LLM. Add --offline to also disable vector memory, QQ, and web search. Check run_summary.json, lifecycle_trace.jsonl, and tools/events.jsonl."
+  },
+  "fixtures": [
+    {
+      "file": "no_intent_direct_action_plan.json",
+      "scenario": "life tick emits an action_plan but no action_intent; the plan must be ignored",
+      "expect": {
+        "selection_phase": "no_intent",
+        "action_plan_status": "",
+        "trace_events": [
+          "life.runtime.direct_action_plan_ignored",
+          "life.runtime.action_intent.none"
+        ],
+        "forbidden_trace_events": [
+          "life.runtime.action_plan.execute"
+        ]
+      }
+    },
+    {
+      "file": "intent_tool_select_no_plan.json",
+      "scenario": "action_intent exists, tool selection returns notes only",
+      "expect": {
+        "selection_phase": "no_plan",
+        "action_plan_status": "",
+        "trace_events": [
+          "life.runtime.action_intent.present",
+          "life.runtime.tool_select.no_plan"
+        ],
+        "forbidden_trace_events": [
+          "life.runtime.action_plan.execute"
+        ]
+      }
+    },
+    {
+      "file": "intent_tool_select_illegal_plan.json",
+      "scenario": "tool selection returns a plan whose tool is unavailable in this runtime",
+      "expect": {
+        "selection_phase": "plan",
+        "action_plan_status": "rejected",
+        "action_plan_error_contains": "not available",
+        "trace_events": [
+          "life.runtime.action_plan.phase"
+        ],
+        "trace_phase": "rejected"
+      }
+    },
+    {
+      "file": "intent_tool_select_executed_plan.json",
+      "scenario": "tool selection returns get_current_time; the result returns inside the same life tick",
+      "expect": {
+        "selection_phase": "plan",
+        "action_plan_status": "executed",
+        "same_tick_tool_feedback": true,
+        "trace_events": [
+          "life.runtime.tool_results.same_tick_context",
+          "life.runtime.action_plan.phase"
+        ],
+        "trace_phase": "executed"
+      }
+    }
+  ]
+}

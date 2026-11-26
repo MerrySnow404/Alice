@@ -41,19 +41,18 @@ page_scene_enabled = true
 ### LLM 路由
 
 ```toml
-# 基础 LLM 地址（Ollama / 兼容服务）
+# Ollama 或其他非 DeepSeek 服务地址
 llm_url = "http://127.0.0.1:11434"
 
 # 默认对话模型
-llm_model = "deepseek-v4-flash"
+llm_model = "deepseek-v4.1-flash"
 
 # 主对话生成模型（留空复用 llm_model）
-dialogue_model = "deepseek-v4-flash"
+dialogue_model = "deepseek-v4.1-flash"
 
-# 主动搭话/调度用的 planner 模型
-impulse_model = "deepseek-v4-flash"
-
-# DeepSeek API 密钥（模型名以 deepseek 开头时自动路由）
+# DeepSeek/opencode-go API endpoint
+deepseek_base_url = "http://127.0.0.1:18778/zen/go/v1"
+# 密钥留空时从本地 config.json 的 deepseek_api_key 读取，不写入仓库
 deepseek_api_key = ""
 
 # 智谱 CharGLM API 密钥（使用 charglm 模型时需要）
@@ -61,7 +60,7 @@ charglm_api_key = ""
 ```
 
 路由逻辑：
-- 模型名以 `deepseek` 开头 → 自动使用 `api.deepseek.com`，需要 `deepseek_api_key`
+- 模型名以 `deepseek` 开头 → 使用 `deepseek_base_url`（默认本机 opencode-go proxy），密钥从 `config.json` 的 `deepseek_api_key` 读取
 - 模型名以 `charglm` 开头 → 使用 `charglm_api_key`，URL 从角色配置或全局 `llm_url`
 - 其他 → 使用 `llm_url`，不需要 key
 
@@ -195,17 +194,43 @@ sticker_dir = "data/stickers"
 
 表情包库会保存语义档案，包括画面描述、图中文字、情绪、适用场景、风格、强度和使用说明。QQ 发送表情包前会用当前群聊和内在叙事流做本地关键词初筛，再把较多相关候选交给 LLM 选择。
 
-### 内在认知反思
+### 内在叙事流与 LifeRuntime
 
 ```toml
-[inner_cognition]
+[inner_stream]
+reset_on_start = true
+max_chars = 1200
+
+[inner_stream_search]
 enabled = true
-consider_interval_seconds = 45.0
-min_events = 1
-max_event_chars = 5000
+base_url = "http://127.0.0.1:58902"
+max_results = 5
+max_event_chars = 6000
+timeout = 45.0
 ```
 
-`inner_cognition` 会在内在叙事流更新后，把 QQ 群友、关系、项目和长期对象的稳定印象写入 `characters/{id}/cognition.json`。它和 `inner_memory` 不同：memory 记录发生过的一整件事，cognition 记录之后会反复影响态度和理解的稳定认识。
+`inner_stream` 只保存主体连续文本和注入上限。节奏、上下文吸收、patch 应用和工具选择由 `[life_runtime]` 控制，不再有单独的 InnerStreamLoop 节奏配置。
+
+`inner_stream_search` 是 LifeRuntime 中 `search_web` 工具读取的 daemon 与结果边界配置。
+
+```toml
+[life_runtime]
+enabled = true
+pool_max_events = 512
+context_max_chars = 8000
+tick_max_tokens = 640
+idle_tick_seconds = 2.0
+tool_timeout = 45.0
+
+[life_runtime.local_thinking]
+enabled = true
+primary_model = "deepseek-v4.1-flash"
+auxiliary_model = "deepseek-v4.1-flash"
+```
+
+`life_runtime` 现在是唯一主生命周期入口。完整字段和调试默认值见 `config/16_life_runtime.toml`。
+
+`auxiliary_model` 留空时跟随实际 `primary_model`，不会再回退到 STT 精炼模型或本地 7B 模型。
 
 ### 回声消除 (AEC)
 
@@ -252,6 +277,34 @@ eval_interval = 2       # 每 N 轮进行一次事件提取
 eval_model = ""          # 留空复用 llm_model
 ```
 
+### 视觉识图后端
+
+配置在 `config/12_vision_context.toml`。截图分析、`observe_screen` 工具和 QQ 图片理解共用这一组设置。
+
+```toml
+# 默认 opencode：复用 DeepSeek 路由（deepseek_base_url + deepseek_api_key）
+vision_backend = "opencode"
+
+# opencode 的模型；留空复用 llm_model（当前 deepseek-v4.1-flash）
+vision_opencode_model = ""
+
+# 仅 dashscope / ollama 使用
+vision_model = "qwen-vl-plus"
+vision_api_key = ""
+
+vision_max_pixels = 921600
+```
+
+解析顺序（`resolve_vision_route`）：
+
+1. 调用方显式传入 backend / model（如 `[qq.image_understanding].model`）。
+2. `vision_backend` / `vision_model` / `vision_opencode_model`。
+3. opencode 最终回落到 `llm_model`；dashscope / ollama 回落到各自默认模型。
+
+opencode 后端使用 OpenAI-compatible `messages`，每张图是 `{"type":"image_url","image_url":{"url":"data:image/..."}}` 加一段 text。该路线已用合成图真实验证过随机文字标签、颜色和形状识别。`dashscope` 和 `ollama` 仍可显式选择。
+
+同一张 QQ 图片的"图片理解"和"表情包收藏判断"会复用第一次解析出的 backend/model，不会中途换后端。
+
 ### 屏幕监控
 
 ```toml
@@ -287,7 +340,7 @@ portrait_overlay_host = "127.0.0.1"
 portrait_overlay_port = 17352
 portrait_decision_interval = 0.0    # 0 = 使用后端默认
 portrait_decay_seconds = 60.0       # 无语音后回退到平静表情的等待时间
-portrait_model = "deepseek-v4-flash"
+portrait_model = "deepseek-v4.1-flash"
 ```
 
 ### 工具调用

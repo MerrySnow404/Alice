@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -31,12 +32,15 @@ class ContextCompactor:
         self.path.mkdir(parents=True, exist_ok=True)
         if self.prompt_manager is None:
             self.prompt_manager = PromptManager()
+        self._live_lock = threading.RLock()
+        self._compact_lock = threading.RLock()
 
     def append_live(self, text: str) -> None:
         text = str(text or "").strip()
         if not text:
             return
-        _append(self.path / "live_timeline.txt", text)
+        with self._live_lock:
+            _append(self.path / "live_timeline.txt", text)
         lifecycle_debug.log("life.context.live_append", character_id=self.character_id, chars=len(text))
 
     def append_event(self, event: input_events.InputEvent, text: str) -> None:
@@ -52,33 +56,44 @@ class ContextCompactor:
         if not text:
             return
         path = self.path / "tool_results_digest.txt"
-        existing = _read(path)
-        merged = _clean_digest("\n".join(part for part in (existing, text) if part))[-self.max_chars :].strip()
-        path.write_text(merged + "\n", encoding="utf-8")
+        with self._live_lock:
+            existing = _read(path)
+            merged = _clean_digest("\n".join(part for part in (existing, text) if part))[-self.max_chars :].strip()
+            path.write_text(merged + "\n", encoding="utf-8")
         lifecycle_debug.log("life.context.tool_result_append", character_id=self.character_id, chars=len(text))
 
     def record_pending_threads(self, text: str) -> None:
         text = _clean_digest(text)
         if not text or _is_empty_marker(text):
             return
-        (self.path / "pending_threads.txt").write_text(text[-self.max_chars :].strip() + "\n", encoding="utf-8")
+        with self._live_lock:
+            (self.path / "pending_threads.txt").write_text(text[-self.max_chars :].strip() + "\n", encoding="utf-8")
         lifecycle_debug.log("life.context.pending_threads_write", character_id=self.character_id, chars=len(text))
 
     def clear_pending_threads(self) -> None:
-        (self.path / "pending_threads.txt").write_text("", encoding="utf-8")
+        with self._live_lock:
+            (self.path / "pending_threads.txt").write_text("", encoding="utf-8")
         lifecycle_debug.log("life.context.pending_threads_clear", character_id=self.character_id)
 
     def clear_tool_results(self) -> None:
-        (self.path / "tool_results_digest.txt").write_text("", encoding="utf-8")
+        with self._live_lock:
+            (self.path / "tool_results_digest.txt").write_text("", encoding="utf-8")
         lifecycle_debug.log("life.context.tool_results_clear", character_id=self.character_id)
 
     def compact_once(self, *, time_context: str, inner_stream: str) -> str:
+        with self._compact_lock:
+            return self._compact_once(time_context=time_context, inner_stream=inner_stream)
+
+    def _compact_once(self, *, time_context: str, inner_stream: str) -> str:
         live_path = self.path / "live_timeline.txt"
         digest_path = self.path / "recent_digest.txt"
-        live = _read(live_path)[-self.max_chars :]
-        previous = _read(digest_path)[-self.max_chars :]
-        pending = _read(self.path / "pending_threads.txt")[-self.max_chars :]
-        tool_results = _read(self.path / "tool_results_digest.txt")[-self.max_chars :]
+        with self._live_lock:
+            live_full = _read(live_path)
+            live = live_full[-self.max_chars :]
+            pending = _read(self.path / "pending_threads.txt")[-self.max_chars :]
+            tool_results = _read(self.path / "tool_results_digest.txt")[-self.max_chars :]
+            previous = _read(digest_path)[-self.max_chars :]
+        live_offset = max(0, len(live_full) - len(live))
         if not live.strip():
             return previous
         lifecycle_debug.log(
@@ -102,25 +117,61 @@ class ContextCompactor:
             )
         else:
             implementation = "llm"
-            messages = self.prompt_manager.render(
-                LIFE_CONTEXT_COMPACT_SCENE,
-                PromptContext(
-                    scene=LIFE_CONTEXT_COMPACT_SCENE,
+            try:
+                messages = self.prompt_manager.render(
+                    LIFE_CONTEXT_COMPACT_SCENE,
+                    PromptContext(
+                        scene=LIFE_CONTEXT_COMPACT_SCENE,
+                        character_id=self.character_id,
+                        values={
+                            "time_context": time_context or "(none)",
+                            "inner_stream": inner_stream or "(empty)",
+                            "previous_digest": previous or "(none)",
+                            "pending_threads": pending or "(none)",
+                            "tool_results_digest": tool_results or "(none)",
+                            "live_events": live or "(none)",
+                        },
+                    ),
+                )
+                digest = self.llm_call(messages, {"function": "life_context_compact", "max_tokens": 512})
+            except Exception as exc:
+                lifecycle_debug.log(
+                    "life.context.compact_failed",
                     character_id=self.character_id,
-                    values={
-                        "time_context": time_context or "(none)",
-                        "inner_stream": inner_stream or "(empty)",
-                        "previous_digest": previous or "(none)",
-                        "pending_threads": pending or "(none)",
-                        "tool_results_digest": tool_results or "(none)",
-                        "live_events": live or "(none)",
-                    },
-                ),
-            )
-            digest = self.llm_call(messages, {"function": "life_context_compact", "max_tokens": 512}).strip()
+                    error=str(exc),
+                    live_chars=len(live),
+                )
+                return previous
         digest = _clean_digest(digest)[-self.max_chars :].strip()
-        digest_path.write_text(digest + "\n", encoding="utf-8")
-        live_path.write_text("", encoding="utf-8")
+        if not digest:
+            lifecycle_debug.log(
+                "life.context.compact_empty_output",
+                character_id=self.character_id,
+                implementation=implementation,
+                live_chars=len(live),
+            )
+            return previous
+        with self._live_lock:
+            latest_digest = _read(digest_path)[-self.max_chars :]
+            if latest_digest != previous:
+                newer = _clean_digest(latest_digest)[-self.max_chars :].strip()
+                lifecycle_debug.log(
+                    "life.context.compact_commit_skipped",
+                    character_id=self.character_id,
+                    reason="newer_digest_committed",
+                    live_chars=len(live),
+                )
+                return newer or digest
+            digest_path.write_text(digest + "\n", encoding="utf-8")
+            current = _read(live_path)
+            remaining = _remaining_live(current, live, offset=live_offset)
+            live_path.write_text(remaining, encoding="utf-8")
+        if remaining == current and current.strip():
+            lifecycle_debug.log(
+                "life.context.compact_live_reconcile_fallback",
+                character_id=self.character_id,
+                live_chars=len(current),
+            )
         self._append_compaction_audit(
             implementation=implementation,
             previous=previous,
@@ -140,13 +191,16 @@ class ContextCompactor:
         return digest
 
     def recent_digest(self) -> str:
-        return _read(self.path / "recent_digest.txt")
+        with self._live_lock:
+            return _read(self.path / "recent_digest.txt")
 
     def pending_threads(self) -> str:
-        return _read(self.path / "pending_threads.txt")
+        with self._live_lock:
+            return _read(self.path / "pending_threads.txt")
 
     def tool_results_digest(self) -> str:
-        return _read(self.path / "tool_results_digest.txt")
+        with self._live_lock:
+            return _read(self.path / "tool_results_digest.txt")
 
     def _append_compaction_audit(
         self,
@@ -204,6 +258,15 @@ def _read(path: Path) -> str:
     if not path.exists():
         return ""
     return path.read_text(encoding="utf-8")
+
+
+def _remaining_live(current: str, consumed: str, *, offset: int) -> str:
+    """Keeps text appended to the live timeline after the compacted snapshot."""
+    if not consumed:
+        return current
+    if 0 <= offset <= len(current) and current[offset : offset + len(consumed)] == consumed:
+        return current[offset + len(consumed) :]
+    return current
 
 
 def _fallback_compact(

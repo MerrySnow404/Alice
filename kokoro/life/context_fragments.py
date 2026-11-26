@@ -35,8 +35,8 @@ class LifeContextFragment:
         if not content:
             content = "(none)"
         return (
-            f'<life_context kind="{kind}" audience="{audience}" role="{role}" '
-            f'source="{source}" created_at="{created_at}" max_chars="{max_chars}">\n'
+            f'<life_context source="{source}" kind="{kind}" audience="{audience}" '
+            f'role="{role}" created_at="{created_at}" max_chars="{max_chars}">\n'
             f"{content}\n"
             "</life_context>"
         )

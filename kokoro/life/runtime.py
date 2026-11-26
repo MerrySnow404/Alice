@@ -45,6 +45,8 @@ class LifeTickResult:
     thought: str = ""
     patch_applied: bool = False
     thinking_intensity: int | None = None
+    action_intent: str = ""
+    selection_phase: str = ""
     action_plan: dict[str, Any] | None = None
     action_plan_status: str = ""
     action_plan_error: str = ""
@@ -120,6 +122,7 @@ class LifeRuntime:
         self._loop_interval = float(self.section.get("idle_tick_seconds", 2.0) or 2.0)
         self._last_prompt_trace_dir: str | None = None
         self._last_memory_core_at = 0.0
+        self._tick_trace_id = ""
         lifecycle_debug.log(
             "life.runtime.init",
             character_id=getattr(session, "character_id", ""),
@@ -218,8 +221,29 @@ class LifeRuntime:
         qq_private_observations = _qq_private_observations(batch)
         for observation in qq_private_observations:
             lifecycle_debug.log("life.runtime.qq_private_observed", **observation)
+        self._tick_trace_id = ""
         if qq_private_observations:
-            self._update_recent_qq_context(qq_private_observations[-1], event_text=event_text)
+            latest_observation = qq_private_observations[-1]
+            self._update_recent_qq_context(latest_observation, event_text=event_text)
+            self._tick_trace_id = str(latest_observation.get("trace_id") or "").strip()
+            if self._tick_trace_id:
+                lifecycle_debug.log(
+                    "life.runtime.qq_trace.selected",
+                    conversation_id=str(latest_observation.get("conversation_id") or ""),
+                    trace_id=self._tick_trace_id,
+                )
+            conversations = {
+                str(observation.get("conversation_id") or "")
+                for observation in qq_private_observations
+                if str(observation.get("conversation_id") or "").strip()
+            }
+            if len(conversations) > 1:
+                lifecycle_debug.log(
+                    "life.runtime.qq_trace.mixed_conversations",
+                    conversations=sorted(conversations),
+                    selected_conversation=str(latest_observation.get("conversation_id") or ""),
+                    trace_id=self._tick_trace_id,
+                )
         if foreground_interaction:
             digest = self.compactor.recent_digest()
             lifecycle_debug.log(
@@ -259,13 +283,13 @@ class LifeRuntime:
         self.time.mark_llm_thought()
         patch_applied = self._apply_patch_from_data(data, inner_stream=inner_stream)
         self._record_pending_threads_from_data(data)
-        if qq_private_observations and not _extract_action_intent_from_data(data):
+        action_intent = _extract_action_intent_from_data(data)
+        if qq_private_observations and not action_intent:
             lifecycle_debug.log(
                 "life.runtime.qq_private.no_action_intent",
                 observations=qq_private_observations,
                 thought_snippet=str(thought or "")[:800],
             )
-        action_intent = _extract_action_intent_from_data(data)
         action_plan = self._select_action_plan_from_data(
             data,
             inner_stream=inner_stream,
@@ -273,13 +297,14 @@ class LifeRuntime:
             digest=digest,
             event_text=event_text,
         )
+        selection_phase = "plan" if action_plan else ("no_plan" if action_intent else "no_intent")
         if action_plan and action_intent:
             action_plan = _attach_expression_intent(action_plan, action_intent)
-        if qq_private_observations and _extract_action_intent_from_data(data) and not action_plan:
+        if qq_private_observations and action_intent and not action_plan:
             lifecycle_debug.log(
                 "life.runtime.qq_private.tool_select_no_plan",
                 observations=qq_private_observations,
-                action_intent=_extract_action_intent_from_data(data),
+                action_intent=action_intent,
             )
         self._write_prompt_trace_result(llm_raw=thought, parsed=data, tool_plan=action_plan)
         if action_plan:
@@ -322,6 +347,8 @@ class LifeRuntime:
                 patch_applied = True
             if followup.get("thinking_intensity") is not None:
                 intensity = followup["thinking_intensity"]
+            if followup.get("selection_phase"):
+                selection_phase = str(followup["selection_phase"])
             if followup.get("action_plan"):
                 action_plan = followup["action_plan"]
                 action_plan_status = str(followup.get("action_plan_status") or action_plan_status)
@@ -338,13 +365,15 @@ class LifeRuntime:
                 plan=action_plan or {},
                 results=action_results,
             )
-        hot_path = bool(batch) or bool(action_plan_status) or self._has_unprocessed_events()
+        hot_path = bool(action_plan_status) or foreground_interaction or self._has_unprocessed_events()
         self._run_memory_core_cycle(defer_if_hot=hot_path)
         lifecycle_debug.log(
             "life.runtime.tick_done",
             processed_events=len(batch),
             patch_applied=patch_applied,
             thinking_intensity=intensity,
+            has_action_intent=bool(action_intent),
+            selection_phase=selection_phase,
             has_action_plan=bool(action_plan),
             action_plan_status=action_plan_status,
             action_plan_error=action_plan_error,
@@ -356,6 +385,8 @@ class LifeRuntime:
             thought=thought,
             patch_applied=patch_applied,
             thinking_intensity=intensity,
+            action_intent=action_intent,
+            selection_phase=selection_phase,
             action_plan=action_plan,
             action_plan_status=action_plan_status,
             action_plan_error=action_plan_error,
@@ -477,6 +508,7 @@ class LifeRuntime:
                 time_context=time_context,
                 digest=self.compactor.recent_digest(),
                 event_text=result_context,
+                stage="tool_followup",
             )
             self._write_prompt_trace_result(llm_raw=thought, parsed=data, tool_plan=action_plan)
             intensity = _extract_intensity_from_data(data)
@@ -486,6 +518,7 @@ class LifeRuntime:
                     "patch_applied": bool(state.get("patch_applied")) or patch_applied,
                     "thinking_intensity": intensity if intensity is not None else state.get("thinking_intensity"),
                     "action_plan": action_plan or state.get("action_plan"),
+                    "selection_phase": "plan" if action_plan else state.get("selection_phase", ""),
                 }
             )
             lifecycle_debug.log(
@@ -565,6 +598,12 @@ class LifeRuntime:
     def _execute_action_plan(self, raw_plan: dict[str, Any]) -> tuple[str, str, dict[str, str]]:
         if self.action_runtime is None:
             lifecycle_debug.log("life.runtime.action_plan.no_runtime", action_plan=raw_plan)
+            lifecycle_debug.log(
+                "life.runtime.action_plan.phase",
+                phase="rejected",
+                reason="no_action_runtime",
+                tools=_plan_tool_names(raw_plan),
+            )
             return "rejected", "action runtime is not available", {}
         try:
             plan = ActionPlan.from_dict(raw_plan)
@@ -575,13 +614,31 @@ class LifeRuntime:
                     plan=plan,
                     error=validation_error,
                 )
+                lifecycle_debug.log(
+                    "life.runtime.action_plan.phase",
+                    phase="rejected",
+                    reason=validation_error,
+                    tools=[node.tool for node in plan.nodes],
+                )
                 return "rejected", validation_error, {}
             lifecycle_debug.log("life.runtime.action_plan.execute", plan=plan)
             results = execute_action_plan(plan, self.action_runtime)
             lifecycle_debug.log("life.runtime.action_plan.done", plan=plan, results=results)
+            lifecycle_debug.log(
+                "life.runtime.action_plan.phase",
+                phase="executed",
+                tools=[node.tool for node in plan.nodes],
+                result_count=len(results),
+            )
             return "executed", "", results
         except Exception as exc:
             lifecycle_debug.log("life.runtime.action_plan.error", action_plan=raw_plan, error=str(exc))
+            lifecycle_debug.log(
+                "life.runtime.action_plan.phase",
+                phase="error",
+                reason=str(exc),
+                tools=_plan_tool_names(raw_plan),
+            )
             return "error", str(exc), {}
 
     def _run(self) -> None:
@@ -676,14 +733,15 @@ class LifeRuntime:
             messages=len(messages),
             trace_dir=trace_dir or "",
         )
-        return self.llm.chat(
-            messages,
-            {
-                "function": "life_tick",
-                "max_tokens": max_tokens,
-                "timeout": int(self.section.get("tick_timeout", 90) or 90),
-            },
-        )
+        options: dict[str, Any] = {
+            "function": "life_tick",
+            "max_tokens": max_tokens,
+            "timeout": int(self.section.get("tick_timeout", 90) or 90),
+        }
+        trace_id = self._recent_qq_trace_id()
+        if trace_id:
+            options["trace_id"] = trace_id
+        return self.llm.chat(messages, options)
 
     def _select_action_plan_from_data(
         self,
@@ -693,21 +751,38 @@ class LifeRuntime:
         time_context: str,
         digest: str,
         event_text: str = "",
+        stage: str = "tick",
     ) -> dict[str, Any] | None:
         if not isinstance(data, dict):
+            lifecycle_debug.log(
+                "life.runtime.action_intent.none",
+                stage=stage,
+                reason="tick_output_not_parsed",
+            )
             return None
         direct_plan = _extract_action_plan_from_data(data)
         if direct_plan:
-            lifecycle_debug.log("life.runtime.direct_action_plan_ignored", action_plan=direct_plan)
+            lifecycle_debug.log(
+                "life.runtime.direct_action_plan_ignored",
+                stage=stage,
+                action_plan=direct_plan,
+            )
         intent = _extract_action_intent_from_data(data)
         if not intent:
+            lifecycle_debug.log(
+                "life.runtime.action_intent.none",
+                stage=stage,
+                has_direct_action_plan=bool(direct_plan),
+            )
             return None
+        lifecycle_debug.log("life.runtime.action_intent.present", stage=stage, action_intent=intent)
         return self._select_action_plan(
             action_intent=intent,
             inner_stream=inner_stream,
             time_context=time_context,
             digest=digest,
             event_text=event_text,
+            stage=stage,
         )
 
     def _select_action_plan(
@@ -718,10 +793,17 @@ class LifeRuntime:
         time_context: str,
         digest: str,
         event_text: str = "",
+        stage: str = "tick",
     ) -> dict[str, Any] | None:
         self._available_actions = self._resolve_available_actions()
         if not self._available_actions:
             lifecycle_debug.log("life.runtime.tool_select.no_available_actions", action_intent=action_intent)
+            lifecycle_debug.log(
+                "life.runtime.tool_select.no_plan",
+                stage=stage,
+                reason="no_available_actions",
+                action_intent=action_intent,
+            )
             return None
         active_event_text = event_text or self._recent_qq_context_text()
         trace_dir = str(Path(self._last_prompt_trace_dir) / "tool_select") if self._last_prompt_trace_dir else None
@@ -773,18 +855,26 @@ class LifeRuntime:
             messages=len(messages),
             trace_dir=trace_dir or "",
         )
+        options: dict[str, Any] = {
+            "function": "life_tool_select",
+            "max_tokens": int(self.section.get("tool_select_max_tokens", 320) or 320),
+            "timeout": int(self.section.get("tool_select_timeout", 60) or 60),
+            "priority": int(self.section.get("tool_select_priority", 1) or 1),
+        }
+        trace_id = self._recent_qq_trace_id()
+        if trace_id:
+            options["trace_id"] = trace_id
         try:
-            raw = self.llm.chat(
-                messages,
-                {
-                    "function": "life_tool_select",
-                    "max_tokens": int(self.section.get("tool_select_max_tokens", 320) or 320),
-                    "timeout": int(self.section.get("tool_select_timeout", 60) or 60),
-                    "priority": int(self.section.get("tool_select_priority", 1) or 1),
-                },
-            )
+            raw = self.llm.chat(messages, options)
         except Exception as exc:
             lifecycle_debug.log("life.runtime.tool_select.error", error=str(exc))
+            lifecycle_debug.log(
+                "life.runtime.tool_select.no_plan",
+                stage=stage,
+                reason="llm_error",
+                error=str(exc),
+                action_intent=action_intent,
+            )
             return None
         parsed = _extract_json(raw)
         plan = _extract_action_plan_from_data(parsed)
@@ -794,6 +884,15 @@ class LifeRuntime:
             json_ok=isinstance(parsed, dict),
             has_action_plan=bool(plan),
         )
+        if not plan:
+            lifecycle_debug.log(
+                "life.runtime.tool_select.no_plan",
+                stage=stage,
+                reason="empty_plan",
+                action_intent=action_intent,
+                raw_chars=len(str(raw or "")),
+            )
+            return None
         return _preserve_search_query_anchors(
             plan,
             "\n".join(
@@ -828,12 +927,15 @@ class LifeRuntime:
         conversation_id = str(observation.get("conversation_id") or "").strip()
         if not conversation_id:
             return
+        trace_id = str(observation.get("trace_id") or "").strip()
         self.action_runtime.tool_context["recent_qq_conversation_id"] = conversation_id
+        self.action_runtime.tool_context["recent_qq_trace_id"] = trace_id
         self.action_runtime.tool_context["recent_qq_event_batch"] = event_text
         self.action_runtime.tool_context["recent_qq_context_updated_at"] = time.monotonic()
         lifecycle_debug.log(
             "life.runtime.qq_context_for_tools",
             conversation_id=conversation_id,
+            trace_id=trace_id,
             event_chars=len(event_text or ""),
         )
 
@@ -854,6 +956,15 @@ class LifeRuntime:
             return ""
         return f"仍有余温的QQ对话现场（约 {int(max(0, age))} 秒前）：\n{event_text}"
 
+    def _recent_qq_trace_id(self) -> str:
+        """Reply trace carried by the QQ input this tick is processing.
+
+        The id is captured when the batch enters the tick, so idle ticks and a
+        different conversation never inherit it from an earlier batch.
+        """
+
+        return str(self._tick_trace_id or "").strip()
+
     def _close_recent_qq_context(self, *, reason: str, plan: dict[str, Any]) -> None:
         if self.action_runtime is None or not hasattr(self.action_runtime, "tool_context"):
             return
@@ -861,6 +972,7 @@ class LifeRuntime:
         if not ctx.get("recent_qq_event_batch"):
             return
         ctx["recent_qq_event_batch"] = ""
+        ctx["recent_qq_trace_id"] = ""
         ctx["recent_qq_context_closed_at"] = time.monotonic()
         lifecycle_debug.log(
             "life.runtime.qq_context_closed",
@@ -1077,14 +1189,15 @@ class LifeRuntime:
                 },
             ),
         )
+        options: dict[str, Any] = {
+            "function": "life_tick_json_repair",
+            "max_tokens": int(self.section.get("json_repair_max_tokens", 900) or 900),
+        }
+        trace_id = self._recent_qq_trace_id()
+        if trace_id:
+            options["trace_id"] = trace_id
         try:
-            return self.llm.chat(
-                messages,
-                {
-                    "function": "life_tick_json_repair",
-                    "max_tokens": int(self.section.get("json_repair_max_tokens", 900) or 900),
-                },
-            ).strip()
+            return self.llm.chat(messages, options).strip()
         except Exception as exc:
             lifecycle_debug.log("life.runtime.thought_repair_error", error=str(exc))
             return ""
@@ -1526,6 +1639,7 @@ def _qq_private_observations(batch: list[Any]) -> list[dict[str, Any]]:
                 "sequence": getattr(item, "sequence", 0),
                 "conversation_id": str(metadata.get("conversation_id") or ""),
                 "label": str(metadata.get("label") or ""),
+                "trace_id": str(metadata.get("trace_id") or ""),
                 "content_snippet": _compact_snippet(content, limit=500),
                 "message_lines": _recent_message_lines(content, limit=3),
             }
@@ -1672,24 +1786,22 @@ def _json_parse_error(text: str) -> str:
 
 
 def _load_json_object_prefix(text: str) -> dict[str, Any] | None:
+    """Decode the JSON object that starts the response, ignoring trailing junk.
+
+    Nested objects are deliberately not treated as candidates: a truncated top
+    level object must stay unparsed so the runtime can ask the repair prompt,
+    instead of silently reading an inner fragment as the whole answer.
+    """
+
     raw = str(text or "").strip()
-    if not raw:
+    start = raw.find("{")
+    if start < 0:
         return None
-    decoder = json.JSONDecoder()
-    starts = [0] if raw.startswith("{") else []
-    starts.extend(match.start() for match in re.finditer(r"\{", raw))
-    seen: set[int] = set()
-    for start in starts:
-        if start in seen:
-            continue
-        seen.add(start)
-        try:
-            data, _ = decoder.raw_decode(raw[start:])
-        except Exception:
-            continue
-        if isinstance(data, dict):
-            return data
-    return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(raw[start:])
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _repair_extra_close_before_known_top_key(text: str) -> str:
@@ -1717,10 +1829,6 @@ def _normalize_json_punctuation(text: str) -> str:
         .replace("\u2018", "'")
         .replace("\u2019", "'")
     )
-
-
-def _extract_action_plan(text: str) -> dict[str, Any] | None:
-    return _extract_action_plan_from_data(_extract_json(text))
 
 
 def _extract_action_plan_from_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -2060,7 +2168,7 @@ def _extract_intensity_from_data(data: dict[str, Any] | None) -> int | None:
 def _format_action_results(plan: dict[str, Any], results: dict[str, str]) -> str:
     if not results:
         return ""
-    lines = ["外部行动返回的材料："]
+    lines = ["[same_tick_tool_results] 外部行动返回的材料："]
     index = 1
     for result in results.values():
         text = str(result or "").strip()

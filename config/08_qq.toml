@@ -68,7 +68,7 @@ absorb_before_decide = false
 
 # QQ 自主参与判断模型。留空则使用 dialogue_model/llm_model。
 # 类型: string
-participation_model = "deepseek-v4-flash"
+participation_model = "deepseek-v4.1-flash"
 
 # 同一会话两次主动发言的最小间隔。只是外层防刷屏边界，不代表兴趣规则。
 # 类型: float
@@ -112,5 +112,10 @@ download_timeout = 15.0
 vision_timeout = 45
 
 # 留空时复用全局 vision_backend / vision_model。
+# backend 可选 opencode（全局默认）/ dashscope / ollama：
+#   opencode 走 deepseek_base_url + deepseek_api_key，model 缺省用 llm_model，
+#   可用 12_vision_context.toml 的 vision_opencode_model 单独覆盖；此处显式填写的
+#   model 优先级最高。
+# 同一张图片的识别和表情包收藏判断会复用同一个 backend/model，不会中途换后端。
 backend = ""
 model = ""

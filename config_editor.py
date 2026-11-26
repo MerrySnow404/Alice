@@ -59,6 +59,10 @@ CHARACTERS_JSON = ROOT / "characters.json"
 PROMPTS_JSON = ROOT / "prompts.json"
 CHARACTERS_DIR = ROOT / "characters"
 
+# Vision backends for the editor page and TOML writer.  "opencode" is first
+# because it is the default route.
+VISION_BACKENDS = ["opencode", "dashscope", "ollama"]
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # SECTION 1 — File I/O
@@ -203,11 +207,12 @@ def toml_llm(cfg: dict) -> str:
         _comment('Ollama 默认: http://127.0.0.1:11434'),
         f"llm_url = {_toml_val(c.get('llm_url', 'http://127.0.0.1:11434'))}\n",
         _comment("默认对话模型名称。"),
-        _comment('Ollama: "qwen2.5:7b", "deepseek-v4-flash" 等'),
-        _comment('模型名以 "deepseek" 开头时自动走 DeepSeek API'),
-        f"llm_model = {_toml_val(c.get('llm_model', 'deepseek-v4-flash'))}\n",
-        _comment("DeepSeek API 密钥。留空时从 config.json 读取。"),
-        _comment("也可通过环境变量 DEEPSEEK_API_KEY 设置（优先级更高）。"),
+        _comment('opencode-go: "deepseek-v4.1-flash"；也可填 Ollama 本地已安装模型名'),
+        _comment('模型名以 "deepseek" 开头时走 deepseek_base_url（默认 opencode-go proxy）'),
+        f"llm_model = {_toml_val(c.get('llm_model', 'deepseek-v4.1-flash'))}\n",
+        _comment("DeepSeek/opencode-go OpenAI-compatible endpoint。"),
+        f"deepseek_base_url = {_toml_val(c.get('deepseek_base_url', 'http://127.0.0.1:18778/zen/go/v1'))}\n",
+        _comment("密钥留空时从本地 config.json 的 deepseek_api_key 读取。"),
         f"deepseek_api_key = {_toml_val(c.get('deepseek_api_key', ''))}\n",
         _comment("智谱 CharGLM API 密钥。使用 charglm 模型时需要。"),
         f"charglm_api_key = {_toml_val(c.get('charglm_api_key', ''))}\n",
@@ -286,7 +291,7 @@ def toml_stt(cfg: dict) -> str:
         _comment("STT — 语音转文字"),
         _comment("流式 ASR 模型存放目录"),
         f"stt_model_dir = {_toml_val(c.get('stt_model_dir', 'models/stt'))}\n",
-        _comment("STT 精炼用小模型。建议 1.5b ~ 7b。设为 '' 跳过精炼"),
+        _comment("STT 精炼用小模型。建议 1.5b 左右。设为 '' 跳过精炼"),
         f"stt_refine_model = {_toml_val(c.get('stt_refine_model', 'qwen2.5:1.5b'))}\n",
         _comment("认知层评估用模型。留空则使用 llm_model"),
         f"cognition_model = {_toml_val(c.get('cognition_model', ''))}\n",
@@ -393,10 +398,12 @@ def toml_vision(cfg: dict) -> str:
     c = cfg.get("vision", cfg)
     lines = [
         _comment("视觉 / 屏幕识别"),
-        _comment('后端: "dashscope"（推荐）, "ollama"'),
-        f"vision_backend = {_toml_val(c.get('vision_backend', 'dashscope'))}\n",
-        _comment('模型: dashscope: "qwen-vl-plus", ollama: "llava" 等'),
+        _comment('后端: "opencode"（默认，走 deepseek_base_url + deepseek_api_key）, "dashscope", "ollama"'),
+        f"vision_backend = {_toml_val(c.get('vision_backend', VISION_BACKENDS[0]))}\n",
+        _comment('dashscope/ollama 模型: "qwen-vl-plus" / "qwen2.5vl:3b" 等；opencode 后端忽略此项'),
         f"vision_model = {_toml_val(c.get('vision_model', 'qwen-vl-plus'))}\n",
+        _comment("opencode 专用模型覆盖；留空复用 llm_model"),
+        f"vision_opencode_model = {_toml_val(c.get('vision_opencode_model', ''))}\n",
         _comment("DashScope API 密钥。也可通过环境变量设置。"),
         f"vision_api_key = {_toml_val(c.get('vision_api_key', ''))}\n",
         _comment("截图缩放上限 (像素总数)。0 = 禁用缩放。默认 921600 = 1280×720"),
@@ -714,7 +721,13 @@ class ChoiceField(FieldRow):
         return self.widget.currentText()
 
     def set_value(self, v):
-        idx = self.widget.findText(str(v) if v is not None else "")
+        text = str(v) if v is not None else ""
+        idx = self.widget.findText(text)
+        if idx < 0 and text:
+            # Keep a value the editor does not list yet (e.g. a backend added
+            # in config) instead of silently saving the first choice.
+            self.widget.addItem(text)
+            idx = self.widget.findText(text)
         if idx >= 0:
             self.widget.setCurrentIndex(idx)
 
@@ -826,6 +839,7 @@ def make_section_page(title: str, fields: list[FieldRow], note: str = "") -> QWi
 def build_llm_page(cfg: dict) -> tuple[QWidget, list[FieldRow]]:
     fields = [
         StringField("llm_url", QLineEdit()),
+        StringField("deepseek_base_url", QLineEdit()),
         StringField("llm_model", QLineEdit()),
         StringField("local_model", QLineEdit()),
     ]
@@ -976,15 +990,16 @@ def build_subtitle_stt_page(cfg: dict) -> tuple[QWidget, list[FieldRow]]:
 
 def build_vision_page(cfg: dict) -> tuple[QWidget, list[FieldRow]]:
     fields = [
-        ChoiceField("vision_backend", QComboBox(), ["dashscope", "ollama"]),
+        ChoiceField("vision_backend", QComboBox(), list(VISION_BACKENDS)),
         StringField("vision_model", QLineEdit()),
         IntField("vision_max_pixels", QSpinBox(), mini=0, maxi=9999999),
+        StringField("vision_opencode_model", QLineEdit()),
     ]
     c = cfg.get("vision", cfg)
     for f in fields:
         f.set_value(cfg.get(f.key, c.get(f.key, "")))
     page = make_section_page("视觉 / 屏幕识别", fields,
-                             note="配置截图分析后端和模型。API 密钥请在「密钥」页面管理。")
+                             note="默认 opencode 后端复用 DeepSeek 路由和 llm_model；dashscope / ollama 可显式选择。API 密钥请在「密钥」页面管理。")
     return page, fields
 
 

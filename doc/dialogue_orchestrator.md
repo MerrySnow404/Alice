@@ -26,7 +26,7 @@
   ├─ DialogueOrchestrator.decide() 低延迟判断
   │    ├─ say / backchannel → 立即输出
   │    └─ silence / observe / schedule → 记录行动
-  └─ InnerStreamLoop 异步吸收同一事件和行动结果
+  └─ LifeRuntime 异步吸收同一事件和行动结果
 ```
 
 如果回复过程中启动搜索、看屏幕或长任务，结果不应直接拼接到旧回复；它应作为新的行动结果事件回到 `InputEventBus`，再由内在叙事流和行动层决定下一步。
@@ -37,7 +37,9 @@
 
 ```text
 当前：DialogueOrchestrator 单独判断说不说
-目标：LifeLoop/ActionPolicy 统一选择 say / wait / observe_screen / search_web / write_memory ...
+目标：LifeRuntime 统一选择 say / wait / observe_screen / search_web / write_memory ...
 ```
+
+LifeRuntime 已成为主行动选择层；DialogueOrchestrator 只负责实时语音快速路径。
 
 在重构完成前，`DialogueOrchestrator` 保留为实时语音体验的快速路径，但它的所有输出都必须回写为事件，让内在叙事流能吸收“我刚刚说了/没说/稍后再说”的经历。

@@ -23,7 +23,7 @@ from .input_events import (
     default_registry,
     format_events_for_prompt,
 )
-from .inner_stream import InnerStream, InnerStreamLoop
+from .inner_stream import InnerStream
 
 __all__ = [
     "EventSubscriber",
@@ -34,7 +34,6 @@ __all__ = [
     "InputPriority",
     "InputTypeRegistry",
     "InnerStream",
-    "InnerStreamLoop",
     "PrivacyMark",
     "build_action_result_event",
     "build_chat_environment_event",

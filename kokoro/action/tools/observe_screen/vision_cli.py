@@ -8,9 +8,28 @@ import sys
 
 from kokoro.core import prompts
 from kokoro.action.tools.observe_screen.vision_apps import format_apps, get_foreground_app, get_running_apps
+from kokoro.action.tools.observe_screen.vision_config import BACKENDS, DEFAULT_BACKEND
 from kokoro.action.tools.observe_screen.vision_public import describe, detect_desktop
 
 logger = logging.getLogger("vision")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Command-line parser for stand-alone vision debugging."""
+    parser = argparse.ArgumentParser(description="Screen capture + vision recognition")
+    parser.add_argument("--prompt", "-p", default=prompts.get("vision.describe_default", "请详细描述这张图片中的内容"))
+    parser.add_argument("--model", "-m", default=None,
+                        help="Model name; defaults from config (opencode uses llm_model)")
+    parser.add_argument("--backend", "-b", default=None, choices=list(BACKENDS),
+                        help=f"Vision backend; defaults to config vision_backend ({DEFAULT_BACKEND})")
+    parser.add_argument("--base-url", default=None)
+    parser.add_argument("--api-key", default=None)
+    parser.add_argument("--timeout", "-t", type=int, default=120)
+    parser.add_argument("--no-apps", action="store_true",
+                        help="Screenshot only, skip running-app info")
+    parser.add_argument("--apps", action="store_true",
+                        help="List running windows and exit (no vision call)")
+    return parser
 
 
 def _safe_print(text: str) -> None:
@@ -26,17 +45,7 @@ def _safe_print(text: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Screen capture + vision recognition")
-    parser.add_argument("--prompt", "-p", default=prompts.get("vision.describe_default", "请详细描述这张图片中的内容"))
-    parser.add_argument("--model", "-m", default=None)
-    parser.add_argument("--backend", "-b", default=None, choices=["ollama", "dashscope"])
-    parser.add_argument("--base-url", default=None)
-    parser.add_argument("--api-key", default=None)
-    parser.add_argument("--timeout", "-t", type=int, default=120)
-    parser.add_argument("--no-apps", action="store_true",
-                        help="Screenshot only, skip running-app info")
-    parser.add_argument("--apps", action="store_true",
-                        help="List running windows and exit (no vision call)")
+    parser = build_parser()
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")

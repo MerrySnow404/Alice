@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from kokoro.action.tools.qq import input as qq_input
+from kokoro.action.tools.qq import reply_trace
 from kokoro.action.tools import say as say_tool
 
 QQToolSender = Callable[[str], str]
@@ -66,11 +67,27 @@ class QQBridge:
                 reason: str = "llm_decided",
             ) -> str:
                 if ws is None:
+                    reply_trace.mark(
+                        conversation_id,
+                        "transport_unavailable",
+                        error="no active QQ transport",
+                    )
                     return "QQ send failed: no active QQ transport."
                 target_id = (conversation_id or "").strip() or self.runtime.recent_conversation_id()
                 if not target_id:
+                    reply_trace.mark(
+                        conversation_id,
+                        "transport_unavailable",
+                        error="no recent conversation",
+                    )
                     return "QQ send failed: no recent conversation."
 
+                trace_id = reply_trace.mark(
+                    target_id,
+                    "transport_start",
+                    message_chars=len(message or ""),
+                    reason=reason,
+                )
                 params = {"message": message}
                 if target_id.startswith("group:"):
                     params["message_type"] = "group"
@@ -79,6 +96,12 @@ class QQBridge:
                     params["message_type"] = "private"
                     params["user_id"] = target_id.split(":", 1)[1]
                 else:
+                    reply_trace.mark(
+                        target_id,
+                        "transport_failed",
+                        trace_id=trace_id,
+                        error=f"unknown conversation_id {target_id!r}",
+                    )
                     return f"QQ send failed: unknown conversation_id {target_id!r}."
 
                 decision = qq_input.QQParticipationDecision(
@@ -91,7 +114,15 @@ class QQBridge:
                 try:
                     future.result(timeout=5)
                 except Exception as exc:
-                    return f"QQ send failed: {type(exc).__name__}: {exc}"
+                    error = f"{type(exc).__name__}: {exc}"
+                    reply_trace.mark(target_id, "transport_failed", trace_id=trace_id, error=error)
+                    return f"QQ send failed: {error}"
+                reply_trace.mark(
+                    target_id,
+                    "transport_sent",
+                    trace_id=trace_id,
+                    message_chars=len(message or ""),
+                )
                 self.runtime.record_sent(decision, self_id=self.runtime.self_id, nickname=self.character_name)
                 print(f"\n[qq] tool say {target_id}: {message[:80]}")
                 return f"QQ message sent to {target_id}: {message}"

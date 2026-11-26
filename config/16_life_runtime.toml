@@ -9,13 +9,9 @@
 # decide rhythm, attention, thinking intensity, and tool plans.
 
 [life_runtime]
-# LifeRuntime is the primary inner-stream/action runtime. Inputs publish events;
-# the inner stream decides when to call tools.
+# LifeRuntime is the inner-stream/action runtime. Inputs publish events; the
+# inner stream decides when to call tools.
 enabled = true
-
-# When true, LifeRuntime owns autonomous inner-stream/action cycling and the
-# old InnerStreamLoop/AutonomousStep is not started for the session.
-primary = true
 
 # Max events retained in the high-throughput information pool.
 pool_max_events = 512
@@ -74,17 +70,19 @@ tool_select_capability_max_chars = 2600
 tool_schema_description_max_chars = 120
 
 [life_runtime.local_thinking]
-# Core life thinking and auxiliary prompt/tool processing use separate models.
+# Core life thinking and auxiliary prompt/tool processing can use separate
+# models. Both currently point at the opencode-go DeepSeek route.
 enabled = true
-primary_model = "deepseek-v4-flash"
-auxiliary_model = "qwen2.5:7b"
+primary_model = "deepseek-v4.1-flash"
+auxiliary_model = "deepseek-v4.1-flash"
 
-# auto tries Ollama first, then OpenAI-compatible on 404. Use "ollama" or
-# "openai" to force a protocol.
+# deepseek-prefixed models always go through deepseek_base_url. For other
+# models, auto tries Ollama first, then OpenAI-compatible on 404. Use
+# "ollama" or "openai" to force a protocol.
 api_style = "auto"
 
-# Empty means llm_url from 03_llm.toml. For local_llm.py use
-# "http://127.0.0.1:14515/v1" and api_style = "openai".
+# Empty means llm_url from 03_llm.toml; only used for non-DeepSeek models.
+# For local_llm.py use "http://127.0.0.1:14515/v1" and api_style = "openai".
 base_url = ""
 temperature = 0.4
 timeout = 20

@@ -138,7 +138,7 @@ class InnerCognitionReflection:
             meaningful.append(
                 input_events.InputEvent(
                     type="text",
-                    source="autonomous_step",
+                    source="life_runtime",
                     content=f"自主认知更新意图：{note}",
                     metadata={"input_type": "cognition_note", "trigger_reason": trigger_reason},
                     priority="normal",

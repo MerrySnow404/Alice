@@ -1,4 +1,6 @@
-# Codex 专注连续性参考落实记录
+# Codex 专注连续性参考落实记录（历史）
+
+> 本文记录 LifeRuntime 迁移期间的落实过程。`life_runtime.primary` 已移除，LifeRuntime 现在是唯一主生命周期；旧 `InnerStreamLoop` / `AutonomousStep` 及其专用配置和提示词已删除。文中的 primary 仅指当时的迁移阶段。
 
 本文记录 `doc/codex_focus_continuity_reference.md` 在 Alice 当前架构中的落实状态。原则不变：程序只是生命现场的骨架，核心是 LLM 自主决策；程序只维护来源、时间、边界、流速、记录和工具执行，不替角色做语义分类或重要性判断。
 
@@ -6,9 +8,9 @@
 
 ### 主意识现场
 
-`LifeRuntime` 已作为主意识现场承载生命 tick。`ChatSession` 在 life runtime 为 primary 时不再启动旧的 `InnerStreamLoop` 和 `AutonomousStep`，避免旧循环与新生命现场同时推着角色行动。
+`LifeRuntime` 已作为唯一主意识现场承载生命 tick。旧的 `InnerStreamLoop` 和 `AutonomousStep` 已移除，不再存在 primary 切换。
 
-工具执行边界没有继续绑在旧 `AutonomousStep` 上。`LifeRuntime` 通过独立的 action runtime 装配注册工具，LLM 在主意识现场选择工具，`ActionRuntime` 只负责执行、发布反馈和调用工具自己的 prepare/execute/after 生命周期。这样 primary 模式既不会恢复旧的自主决策循环，也不会失去工具能力。
+工具执行边界没有继续绑在旧 `AutonomousStep` 上。`LifeRuntime` 通过独立的 action runtime 装配注册工具，LLM 在主意识现场选择工具，`ActionRuntime` 只负责执行、发布反馈和调用工具自己的 prepare/execute/after 生命周期。这样既不会恢复旧的自主决策循环，也不会失去工具能力。
 
 代码证据：
 
@@ -51,7 +53,7 @@
 
 工具 prompt manifest 现在始终从项目源码目录读取，不受 debug run 输出目录影响。LifeRuntime 的“可用工具能力”只展示当前可用 action、工具用途、prepare/after LLM 阶段标记和 schema，不把不可用 action 暴露给 LLM。
 
-主意识 prompt 默认不再注入完整 prepare/after 文本。完整阶段提示词仍由工具自己的 prepare/execute/after 生命周期使用；主意识只需要知道“有什么能力”和“参数边界”。这是为了避免本地 7B 在 life tick 中被工具阶段提示污染，导致 JSON 契约失败、复制 say/search 的 after 文案，或把工具回流说明误写进 inner_stream。需要诊断阶段提示词时，可以显式打开 `include_tool_stage_prompts_in_life_prompt`。
+主意识 prompt 默认不再注入完整 prepare/after 文本。完整阶段提示词仍由工具自己的 prepare/execute/after 生命周期使用；主意识只需要知道“有什么能力”和“参数边界”。这是为了避免小参数模型在 life tick 中被工具阶段提示污染，导致 JSON 契约失败、复制 say/search 的 after 文案，或把工具回流说明误写进 inner_stream。需要诊断阶段提示词时，可以显式打开 `include_tool_stage_prompts_in_life_prompt`。
 
 工具结果和输入池也继续收紧为“材料”而不是“可复制正文”。输入池现在用 `<input_event ...>` 片段呈现来源、时间、等待时长和内容，避免旧的 `[#序号 时间 source]` 日志行被模型当作 inner_stream 文本复制。主意识 prompt 明确要求：输入池包装、高密度上下文、pending threads、记忆材料和工具候选结果都不能原样搬进 inner_stream，只能转化成此刻注意力的变化。
 
@@ -173,7 +175,7 @@ python scripts/analyze_life_runtime_debug.py test_runs\life_runtime_debug_lerwa_
   - `context_continuity.prompt_trace_dirs`: 3。
   - `context_continuity.compaction_audit_records`: 2。
   - `errors.count`: 0。
-  - 这次验证还覆盖了 primary life runtime 使用独立 action runtime 装配工具的路径。
+  - 这次验证还覆盖了 LifeRuntime 使用独立 action runtime 装配工具的路径。
 - `test_runs/life_runtime_debug_lerwa_scripted_20260706-024946-222968`
   - `tick_count`: 2。
   - `action_plan.executed`: 1。

@@ -70,21 +70,22 @@ class PromptManagementTests(unittest.TestCase):
 
         self.assertEqual(rendered.content, "<test>\nhello Alice\n</test>")
 
-    def test_prompt_manager_renders_life_tick_from_legacy_prompt(self) -> None:
+    def test_prompt_manager_renders_life_tick_scene(self) -> None:
         manager = PromptManager()
         ctx = PromptContext(
             scene=LIFE_TICK_SCENE,
             character_id="test_role",
             character_name="Test Role",
             values={
+                "character_profile": "profile line",
+                "cognition_context": "cognition line",
+                "memory_context": "memory line",
                 "inner_stream": "I am here.",
                 "inner_stream_version": 3,
                 "time_context": "Runtime elapsed: 10s",
                 "context_digest": "one dense line",
-                "tool_capabilities": "Registered action names: get_current_time",
                 "event_batch": "new text",
                 "pending_threads": "(none)",
-                "tool_results_digest": "(none)",
             },
         )
 
@@ -94,7 +95,12 @@ class PromptManagementTests(unittest.TestCase):
         self.assertIn("<life_contract>", messages[0]["content"])
         self.assertIn("Test Role", messages[0]["content"])
         self.assertIn("I am here.", messages[1]["content"])
-        self.assertIn("Registered action names", messages[1]["content"])
+        self.assertIn("profile line", messages[1]["content"])
+        self.assertIn("cognition line", messages[1]["content"])
+        self.assertIn("memory line", messages[1]["content"])
+        self.assertIn("new text", messages[1]["content"])
+        self.assertNotIn("Registered action names", messages[1]["content"])
+        self.assertNotIn("tool_capabilities", messages[1]["content"])
         self.assertIsNotNone(manager.last_trace)
         self.assertEqual(manager.last_trace.scene, LIFE_TICK_SCENE)
 
@@ -108,20 +114,41 @@ class PromptManagementTests(unittest.TestCase):
         self.assertIn("{{ live_events }}", compact)
         self.assertNotIn("{name}", base)
 
-    def test_life_prompt_preserves_action_plan_and_pending_thread_contracts(self) -> None:
+    def test_life_tick_contract_keeps_execution_protocol_out_of_life_layer(self) -> None:
         base = load_template("life/base.md")
         tick = load_template("life/inner_stream_tick.md")
         combined = base + "\n" + tick
 
-        self.assertIn('"id":"a1","tool":"能力名"', combined)
-        self.assertIn('"id":"a1 tool=能力名"', combined)
-        self.assertIn("不要把能力名、等号、空格或参数塞进 id", combined)
-        self.assertIn("pending_threads 是留给未来自己的自然牵挂", combined)
-        self.assertIn("不要只在 notes 里说", combined)
-        self.assertIn("写 inner_stream 时用“问题如何变了”", combined)
+        for field in ("thinking_intensity", "inner_stream_patch", "action_intent", "pending_threads", "notes"):
+            self.assertIn(field, combined)
+        self.assertIn('{"op":"append","text":"', combined)
+        self.assertIn('{"op":"replace","target":"', combined)
+        self.assertIn("pending_threads", tick)
+
+        self.assertNotIn("action_plan", combined)
+        self.assertNotIn("Registered action names", combined)
+        self.assertNotIn('"tool"', combined)
+        self.assertNotIn("args", combined)
+        self.assertNotIn('"id":"a1"', combined)
+        for spec in discover_tool_prompt_specs(Path("kokoro") / "action" / "tools"):
+            for action in spec.actions or (spec.name,):
+                self.assertNotIn(action, combined)
+
+    def test_tool_select_owns_action_plan_protocol(self) -> None:
+        system = load_template("life/tool_select_system.md")
+        user = load_template("life/tool_select_user.md")
+        combined = system + "\n" + user
+
+        self.assertIn('{"id":"a1","tool":"可用能力名","args":{}}', combined)
+        self.assertIn("只使用可用能力里逐字列出的 action name", user)
+        self.assertIn("不要在 action 对象的 args 外面放", system)
+        self.assertIn("action_plan", combined)
         self.assertNotIn('"tool":"search_web"', combined)
         self.assertNotIn("read_article", combined)
         self.assertNotIn("download_source_code", combined)
+        for spec in discover_tool_prompt_specs(Path("kokoro") / "action" / "tools"):
+            for action in spec.actions or (spec.name,):
+                self.assertNotIn(action, combined)
 
     def test_memory_templates_are_filesystem_backed_strict_templates(self) -> None:
         cognition = load_template("memory/cognition_evaluate_user.md")
@@ -378,9 +405,14 @@ class PromptManagementTests(unittest.TestCase):
         self.assertIn("search_web", catalog)
         self.assertIn("say", catalog)
         self.assertIn("get_current_time", catalog)
-        self.assertNotIn("你在为 search_web 工具提炼搜索请求", catalog)
-        self.assertIn("你在为 search_web 工具提炼搜索请求", detailed_catalog)
-        self.assertIn("query 要保留当前注意力里的具体对象", detailed_catalog)
+        prepare_prompt = index["search_web"].prepare_prompt
+        self.assertTrue(prepare_prompt)
+        prepare_opening = prepare_prompt.splitlines()[0].strip()
+        self.assertNotIn(prepare_opening, catalog)
+        self.assertNotIn("  prepare: ", catalog)
+        self.assertIn(prepare_opening, detailed_catalog)
+        self.assertIn("  prepare: ", detailed_catalog)
+        self.assertIn("  after: ", detailed_catalog)
 
     def test_every_registered_action_has_tool_prompt_manifest_entry(self) -> None:
         registry = tool_spec.ActionToolRegistry()

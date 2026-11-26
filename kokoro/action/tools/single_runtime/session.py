@@ -18,7 +18,6 @@ class SingleSessionRuntime:
     aec_enabled: bool = False
     stt_refine_inline: bool = False
     stt_dialogue_pool_enabled: bool = False
-    proactive_enabled: bool = False
     stt_enabled: bool = False
 
 
@@ -28,7 +27,6 @@ def load_session_runtime(
     config: dict,
     root: Path,
     model_override: str | None = None,
-    no_proactive: bool = False,
     no_stt: bool = False,
     printer=print,
 ) -> SingleSessionRuntime:
@@ -53,6 +51,5 @@ def load_session_runtime(
         aec_enabled=cfg.aec_enabled(),
         stt_refine_inline=cfg.stt_refine_mode() == "inline",
         stt_dialogue_pool_enabled=cfg.stt_dialogue_pool_enabled(),
-        proactive_enabled=cfg.proactive_enabled() and not no_proactive,
         stt_enabled=cfg.stt_enabled() and not no_stt,
     )

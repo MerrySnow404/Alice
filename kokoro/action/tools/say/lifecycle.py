@@ -101,7 +101,6 @@ def print_single_startup_summary(
     tts_engine=None,
     portrait_worker=None,
     vts_runtime=None,
-    use_proactive: bool,
     tool_enabled: bool,
     background_runtime=None,
     live_runtime=None,
@@ -119,7 +118,6 @@ def print_single_startup_summary(
     printer(f"  TTS: {tts_engine is not None}")
     printer(f"  Portrait: {portrait_worker is not None}")
     printer(f"  VTS: {bool(getattr(vts_runtime, 'connected', False))}")
-    printer(f"  Proactive dialogue: {use_proactive}")
     printer(f"  Tool calling: {tool_enabled}")
     printer(f"  Screen watch: {bool(getattr(background_runtime, 'screen_watch_enabled', False))}")
     printer(f"  Edge page cache: {bool(getattr(background_runtime, 'edge_cache_enabled', False))}")
@@ -141,7 +139,6 @@ def print_single_output_startup_summary(
     device,
     output_resources: SingleOutputResources,
     vts_runtime=None,
-    use_proactive: bool,
     tool_enabled: bool,
     background_runtime=None,
     live_runtime=None,
@@ -155,7 +152,6 @@ def print_single_output_startup_summary(
         tts_engine=output_resources.tts_engine,
         portrait_worker=output_resources.portrait_worker,
         vts_runtime=vts_runtime,
-        use_proactive=use_proactive,
         tool_enabled=tool_enabled,
         background_runtime=background_runtime,
         live_runtime=live_runtime,

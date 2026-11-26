@@ -1,0 +1,9 @@
+{
+  "life_tick": {
+    "thinking_intensity": 45,
+    "action_intent": "想确认一下这条线索有没有对应的可用能力。"
+  },
+  "life_tool_select": {
+    "notes": "当前可用能力无法表达这个行动意向。"
+  }
+}

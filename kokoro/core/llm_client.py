@@ -22,7 +22,8 @@ def api_headers(model: str) -> dict[str, str]:
 
 def api_base_for(model: str) -> str:
     if cfg.is_deepseek_model(model):
-        return cfg.deepseek_url() + "/v1"
+        base = cfg.deepseek_url().rstrip("/")
+        return base if re.search(r"/v\d+$", base) else base + "/v1"
     return cfg.api_base()
 
 

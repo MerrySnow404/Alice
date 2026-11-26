@@ -21,53 +21,89 @@ class MemoryStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def write(self, draft: MemoryRecordDraft) -> MemoryRecord:
+    def write(self, draft: MemoryRecordDraft, *, write_key: str = "") -> MemoryRecord:
+        if write_key:
+            existing = self.record_for_write_key(write_key)
+            if existing is not None:
+                return existing
         record_id = new_id("mem")
         now = now_iso()
         keywords = _clean_list(draft.keywords) or _keywords(draft.content)
-        with closing(self._connect()) as conn:
-            with conn:
-                conn.execute(
-                """
-                insert into memory_records (
-                  id, character_id, record_form, content, summary, created_at, updated_at,
-                  last_accessed_at, last_diffused_at, access_count, direct_access_count,
-                  diffused_access_count, importance, emotional_impact, keywords_json,
-                  tags_json, source_event_ids_json, evidence_json, related_memory_ids_json,
-                  metadata_json, index_status, deleted_at
-                ) values (?, ?, ?, ?, ?, ?, ?, '', '', 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '')
-                """,
-                    (
-                        record_id,
-                        draft.character_id,
-                        draft.record_form,
-                        draft.content.strip(),
-                        draft.summary.strip(),
-                        now,
-                        now,
-                        clamp01(draft.importance, 0.5),
-                        max(-1.0, min(1.0, float(draft.emotional_impact or 0.0))),
-                        json.dumps(keywords, ensure_ascii=False),
-                        json.dumps(_clean_list(draft.tags), ensure_ascii=False),
-                        json.dumps(_clean_list(draft.source_event_ids), ensure_ascii=False),
-                        json.dumps(draft.evidence or [], ensure_ascii=False, default=str),
-                        json.dumps(_clean_list(draft.related_memory_ids), ensure_ascii=False),
-                        json.dumps(draft.metadata or {}, ensure_ascii=False, default=str),
-                    ),
-                )
+        try:
+            with closing(self._connect()) as conn:
+                with conn:
+                    conn.execute(
+                    """
+                    insert into memory_records (
+                      id, character_id, record_form, content, summary, created_at, updated_at,
+                      last_accessed_at, last_diffused_at, access_count, direct_access_count,
+                      diffused_access_count, importance, emotional_impact, keywords_json,
+                      tags_json, source_event_ids_json, evidence_json, related_memory_ids_json,
+                      metadata_json, index_status, deleted_at
+                    ) values (?, ?, ?, ?, ?, ?, ?, '', '', 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '')
+                    """,
+                        (
+                            record_id,
+                            draft.character_id,
+                            draft.record_form,
+                            draft.content.strip(),
+                            draft.summary.strip(),
+                            now,
+                            now,
+                            clamp01(draft.importance, 0.5),
+                            max(-1.0, min(1.0, float(draft.emotional_impact or 0.0))),
+                            json.dumps(keywords, ensure_ascii=False),
+                            json.dumps(_clean_list(draft.tags), ensure_ascii=False),
+                            json.dumps(_clean_list(draft.source_event_ids), ensure_ascii=False),
+                            json.dumps(draft.evidence or [], ensure_ascii=False, default=str),
+                            json.dumps(_clean_list(draft.related_memory_ids), ensure_ascii=False),
+                            json.dumps(draft.metadata or {}, ensure_ascii=False, default=str),
+                        ),
+                    )
+                    self._register_write_key(conn, write_key, record_id)
+        except sqlite3.IntegrityError:
+            existing = self.record_for_write_key(write_key) if write_key else None
+            if existing is not None:
+                return existing
+            raise
         self._link_new_record(record_id)
         return self.get(record_id)  # type: ignore[return-value]
 
-    def write_or_merge(self, draft: MemoryRecordDraft, *, recent_limit: int = 24) -> tuple[MemoryRecord, bool]:
+    def write_or_merge(
+        self,
+        draft: MemoryRecordDraft,
+        *,
+        recent_limit: int = 24,
+        write_key: str = "",
+    ) -> tuple[MemoryRecord, bool]:
+        if write_key:
+            existing = self.record_for_write_key(write_key)
+            if existing is not None:
+                return existing, True
         target = self._find_similar_recent(draft, limit=recent_limit)
         if target is None:
-            return self.write(draft), False
-        return self.merge(target.id, draft), True
+            return self.write(draft, write_key=write_key), False
+        return self.merge(target.id, draft, write_key=write_key), True
 
-    def merge(self, record_id: str, draft: MemoryRecordDraft) -> MemoryRecord:
+    def record_for_write_key(self, write_key: str) -> MemoryRecord | None:
+        key = str(write_key or "").strip()
+        if not key:
+            return None
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                select r.* from memory_write_keys k
+                join memory_records r on r.id = k.record_id
+                where k.character_id = ? and k.write_key = ?
+                """,
+                (self.character_id, key),
+            ).fetchone()
+        return MemoryRecord.from_row(row) if row else None
+
+    def merge(self, record_id: str, draft: MemoryRecordDraft, *, write_key: str = "") -> MemoryRecord:
         current = self.get(record_id)
         if current is None:
-            return self.write(draft)
+            return self.write(draft, write_key=write_key)
         now = now_iso()
         keywords = _merge_lists(current.keywords, draft.keywords, _keywords(draft.content))
         tags = _merge_lists(current.tags, draft.tags)
@@ -81,40 +117,47 @@ class MemoryStore:
         emotional = current.emotional_impact
         if abs(float(draft.emotional_impact or 0.0)) > abs(emotional):
             emotional = float(draft.emotional_impact or 0.0)
-        with closing(self._connect()) as conn:
-            with conn:
-                conn.execute(
-                    """
-                    update memory_records
-                    set content = ?,
-                        summary = ?,
-                        updated_at = ?,
-                        importance = ?,
-                        emotional_impact = ?,
-                        keywords_json = ?,
-                        tags_json = ?,
-                        source_event_ids_json = ?,
-                        evidence_json = ?,
-                        related_memory_ids_json = ?,
-                        metadata_json = ?,
-                        index_status = 'pending'
-                    where id = ? and deleted_at = ''
-                    """,
-                    (
-                        content,
-                        summary,
-                        now,
-                        max(clamp01(current.importance, 0.5), clamp01(draft.importance, 0.5)),
-                        max(-1.0, min(1.0, emotional)),
-                        json.dumps(keywords, ensure_ascii=False),
-                        json.dumps(tags, ensure_ascii=False),
-                        json.dumps(source_event_ids, ensure_ascii=False),
-                        json.dumps(evidence, ensure_ascii=False, default=str),
-                        json.dumps(related_memory_ids, ensure_ascii=False),
-                        json.dumps(metadata, ensure_ascii=False, default=str),
-                        record_id,
-                    ),
-                )
+        try:
+            with closing(self._connect()) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        update memory_records
+                        set content = ?,
+                            summary = ?,
+                            updated_at = ?,
+                            importance = ?,
+                            emotional_impact = ?,
+                            keywords_json = ?,
+                            tags_json = ?,
+                            source_event_ids_json = ?,
+                            evidence_json = ?,
+                            related_memory_ids_json = ?,
+                            metadata_json = ?,
+                            index_status = 'pending'
+                        where id = ? and deleted_at = ''
+                        """,
+                        (
+                            content,
+                            summary,
+                            now,
+                            max(clamp01(current.importance, 0.5), clamp01(draft.importance, 0.5)),
+                            max(-1.0, min(1.0, emotional)),
+                            json.dumps(keywords, ensure_ascii=False),
+                            json.dumps(tags, ensure_ascii=False),
+                            json.dumps(source_event_ids, ensure_ascii=False),
+                            json.dumps(evidence, ensure_ascii=False, default=str),
+                            json.dumps(related_memory_ids, ensure_ascii=False),
+                            json.dumps(metadata, ensure_ascii=False, default=str),
+                            record_id,
+                        ),
+                    )
+                    self._register_write_key(conn, write_key, record_id)
+        except sqlite3.IntegrityError:
+            existing = self.record_for_write_key(write_key) if write_key else None
+            if existing is not None:
+                return existing
+            raise
         return self.get(record_id)  # type: ignore[return-value]
 
     def get(self, record_id: str) -> MemoryRecord | None:
@@ -268,6 +311,19 @@ class MemoryStore:
             self.link(record_id, other.id, link_type="temporal_near", weight=0.35)
             self.link(other.id, record_id, link_type="temporal_near", weight=0.25)
 
+    def _register_write_key(self, conn: sqlite3.Connection, write_key: str, record_id: str) -> None:
+        key = str(write_key or "").strip()
+        if not key:
+            return
+        conn.execute(
+            """
+            insert into memory_write_keys (
+              character_id, write_key, record_id, created_at
+            ) values (?, ?, ?, ?)
+            """,
+            (self.character_id, key, record_id, now_iso()),
+        )
+
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn:
             with conn:
@@ -316,6 +372,17 @@ class MemoryStore:
             )
                 conn.execute("create index if not exists idx_memory_records_character on memory_records(character_id)")
                 conn.execute("create index if not exists idx_memory_links_from on memory_links(character_id, from_memory_id)")
+                conn.execute(
+                """
+                create table if not exists memory_write_keys (
+                  character_id text not null,
+                  write_key text not null,
+                  record_id text not null,
+                  created_at text not null,
+                  primary key (character_id, write_key)
+                )
+                """
+            )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path)

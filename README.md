@@ -50,8 +50,10 @@ ollama pull bge-m3:latest
 `config/*.toml`：
 
 ```toml
+# deepseek* 模型走 deepseek_base_url（opencode-go proxy）；llm_url 只服务非 DeepSeek 模型
 llm_url = "http://127.0.0.1:11434"
-llm_model = "deepseek-v4-flash"
+llm_model = "deepseek-v4.1-flash"
+deepseek_base_url = "http://127.0.0.1:18778/zen/go/v1"
 memory_backend = "mem0"
 tts_backend = "minimax"
 tts_volume = 1.0
@@ -150,9 +152,9 @@ config.json      本地密钥覆盖
 
 - [生命周期架构](doc/lifecycle.md) — 信息事件、内在叙事流、行动能力和结果回流
 - [架构概览](doc/overview.md) — 当前模块如何落到生命周期架构上
-- [内在叙事流](doc/inner_stream.md) — 连续主体状态和更新节奏
+- [内在叙事流](doc/inner_stream.md) — 连续主体状态和 patch 更新
 - [行动能力与工具](doc/user_commands.md) — 说话、沉默、搜索、观察、记忆等能力化
-- [自主系统 Roadmap](doc/autonomous_roadmap.md) — 后续重构顺序
+- [自主系统 Roadmap](doc/autonomous_roadmap.md) — 历史重构路线记录
 
 模块参考：
 

@@ -98,7 +98,12 @@ class MemorySystem:
         return record
 
     def write_draft(self, draft: MemoryRecordDraft):
-        record, merged = self.store.write_or_merge(draft)
+        write_key = str(getattr(draft, "write_key", "") or "").strip()
+        if write_key:
+            existing = self.store.record_for_write_key(write_key)
+            if existing is not None:
+                return existing
+        record, merged = self.store.write_or_merge(draft, write_key=write_key)
         self.index.sync_record(content=record.content, summary=record.summary, tags=record.tags)
         self.working_context.append_recent_memory(record.summary or record.content, source="merged" if merged else "written")
         return record

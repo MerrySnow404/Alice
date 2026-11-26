@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+@dataclass
 class QQImageRef:
     raw: str
     url: str = ""
@@ -13,6 +14,7 @@ class QQImageRef:
     sub_type: str = ""
 
 
+@dataclass
 class QQImageUnderstanding:
     image: QQImageRef
     local_path: str
@@ -21,6 +23,10 @@ class QQImageUnderstanding:
     text: str = ""
     tone: str = ""
     context_meaning: str = ""
+    # Route resolved when this image was read; the sticker-save decision must
+    # reuse it so one image is not sent to two different backends/models.
+    vision_backend: str = ""
+    vision_model: str = ""
 
     def prompt_text(self) -> str:
         parts = [

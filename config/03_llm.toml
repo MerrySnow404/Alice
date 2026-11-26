@@ -6,26 +6,28 @@
 # 类型: string (URL)
 # Ollama 默认: http://127.0.0.1:11434
 # OpenAI 兼容服务: http://127.0.0.1:8000/v1（程序会自动补 /v1）
-# DeepSeek 等云端 API 不需要在此填地址，由模型名自动路由。
+# 当前 DeepSeek 路由通过本地 opencode-go proxy 转发。
 llm_url = "http://127.0.0.1:11434"
 
 # 默认对话模型名称。
 # 类型: string（模型名）
-# 使用 Ollama: "qwen2.5:7b", "deepseek-v4-flash" 等
-# 使用 OpenAI 兼容服务: 按服务支持的模型名填写
-# 使用 DeepSeek: 模型名以 "deepseek" 开头时自动走 DeepSeek API
+# 当前使用 opencode-go 提供的 DeepSeek v4.1 Flash。
 # 可通过启动参数 --model 临时覆盖。
-llm_model = "deepseek-v4-flash"
+llm_model = "deepseek-v4.1-flash"
 
 # 主对话生成模型。
 # 类型: string（模型名）
 # 留空时复用 llm_model；若角色卡里填写 llm_model，启动参数 --model 仍优先覆盖。
-dialogue_model = "deepseek-v4-flash"
+dialogue_model = "deepseek-v4.1-flash"
 
-# DeepSeek API 密钥。模型名以 deepseek 开头时自动使用 DeepSeek 云端 API。
-# 也可以通过环境变量 DEEPSEEK_API_KEY 设置（环境变量优先级更高）。
-# 留空时从 config.json 的 deepseek_api_key 读取。
-# 类型: string
+# DeepSeek/OpenAI-compatible endpoint。
+# 本地 opencode-go proxy 默认地址：
+# http://127.0.0.1:18778/zen/go/v1
+deepseek_base_url = "http://127.0.0.1:18778/zen/go/v1"
+
+# 密钥不要写入仓库。
+# 留空时从本地 config.json 的 deepseek_api_key 读取（推荐）。
+# 也可用环境变量 DEEPSEEK_API_KEY 覆盖。
 deepseek_api_key = ""
 
 # 智谱 CharGLM API 密钥。使用 charglm 模型时需要。

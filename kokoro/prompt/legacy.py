@@ -48,7 +48,6 @@ _TEMPLATE_OVERRIDES: dict[str, str] = {
     "inner_memory_reflection.user": "memory/reflection_user.md",
 }
 _TEMPLATE_GROUPS: dict[str, str] = {
-    "autonomous_step": "life",
     "inner_stream": "life",
     "dialogue_orchestrator": "dialogue",
     "multi_dialogue_orchestrator": "dialogue",

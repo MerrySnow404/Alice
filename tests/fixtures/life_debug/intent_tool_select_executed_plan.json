@@ -1,0 +1,20 @@
+{
+  "life_tick": [
+    {
+      "thinking_intensity": 50,
+      "action_intent": "查一下当前时间，把返回当作同一现场的材料。"
+    },
+    {
+      "thinking_intensity": 35,
+      "notes": "the returned time has been absorbed in the same tick"
+    }
+  ],
+  "life_tool_select": {
+    "action_plan": {
+      "reason": "translate the time-check intent into one available action",
+      "actions": [
+        {"id": "time_check", "tool": "get_current_time", "args": {}}
+      ]
+    }
+  }
+}

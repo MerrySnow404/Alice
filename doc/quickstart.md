@@ -33,8 +33,10 @@ pip install cartesia
 
 ```toml
 # config/03_llm.toml, config/04_tts.toml, config/06_memory.toml
+# deepseek* 模型走 deepseek_base_url（opencode-go proxy）；llm_url 只服务非 DeepSeek 模型
 llm_url = "http://127.0.0.1:11434"
-llm_model = "deepseek-v4-flash"
+llm_model = "deepseek-v4.1-flash"
+deepseek_base_url = "http://127.0.0.1:18778/zen/go/v1"
 memory_backend = "mem0"
 tts_backend = "minimax"
 tts_volume = 1.0
@@ -121,7 +123,7 @@ STT 模块需要额外安装。如果不需要语音输入，可以用 `text_cli
 Windows 非 UTF-8 编码导致。使用 `text_cli.py` 或浏览器查看中文内容。
 
 ### DeepSeek API 返回 401
-检查 `config.json` 中的 `deepseek_api_key` 是否正确，以及环境变量 `DEEPSEEK_API_KEY` 是否被设置。
+确认本机 opencode-go proxy 已启动，并在本地 `config.json` 的 `deepseek_api_key` 填入密钥。
 
 ### 麦克风没有声音
 运行 `python cli.py --list-devices` 查看可用设备，用 `--device` 指定：

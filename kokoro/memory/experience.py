@@ -59,8 +59,14 @@ class MemoryExperienceWorker:
         if not events:
             return MemoryExperienceResult(notes="no new raw events")
         updated = self._update_workspace(events)
+        if not updated:
+            return MemoryExperienceResult(
+                updated=False,
+                event_count=len(events),
+                notes="workspace update failed",
+            )
         self._advance_cursor(events)
-        return MemoryExperienceResult(updated=updated, event_count=len(events), notes="workspace updated" if updated else "workspace unchanged")
+        return MemoryExperienceResult(updated=True, event_count=len(events), notes="workspace updated")
 
     def _next_events(self) -> list[dict[str, Any]]:
         event_log = getattr(self.memory_system, "event_log", None)

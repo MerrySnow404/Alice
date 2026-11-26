@@ -21,6 +21,8 @@ from kokoro.action.tools.qq.input_recording import (
 )
 from kokoro.action.tools.qq.models import QQRawMessage
 from kokoro.action.tools.qq.participant import QQParticipationDecision
+from kokoro.action.tools.qq import reply_trace
+from kokoro.action.tools.qq.social_identity import _is_self_message
 
 
 class QQInputRuntime:
@@ -83,6 +85,14 @@ class QQInputRuntime:
         return False
 
     def _ingest_allowed_message(self, message: QQRawMessage) -> None:
+        if not _is_self_message(message, self.self_id):
+            reply_trace.begin(
+                message.conversation_id,
+                origin="qq_input",
+                message_id=message.message_id,
+                message_type=message.message_type,
+                speaker=message.nickname or message.user_id,
+            )
         self.environment.ingest(message)
         self._record_social_feedback_candidate(message)
         self._record_search_request_candidate(message)
@@ -117,7 +127,15 @@ class QQInputRuntime:
             priority: input_events.InputPriority = "normal"
             if packet.message_type == "private":
                 priority = "high"
-            self.environment.publish_packet(packet, priority=priority)
+            event = self.environment.publish_packet(packet, priority=priority)
+            reply_trace.mark(
+                packet.conversation_id,
+                "published",
+                event_id=str(getattr(event, "id", "") or ""),
+                priority=priority,
+                unread_count=packet.unread_count,
+                turn_key=packet.turn_key,
+            )
 
         if packets:
             return QQParticipationDecision(reason="qq input published to inner stream")

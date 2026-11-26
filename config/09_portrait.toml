@@ -39,4 +39,4 @@ portrait_click_through = false
 # 类型: string
 # 注意：如果有角色配置覆盖了 llm_model（如蓬莱用 charglm-4），
 # 此处必须显式指定，避免回退到角色专用的对话模型。
-portrait_model = "deepseek-v4-flash"
+portrait_model = "deepseek-v4.1-flash"

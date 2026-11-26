@@ -45,8 +45,6 @@ def start_default_runtime(
     memory_backend,
     session,
     tts_engine,
-    dialogue,
-    use_proactive: Callable[[], bool] | bool,
 ) -> BackgroundToolRuntime:
     screen_cfg = config.get("screen_watch", {})
     if not isinstance(screen_cfg, dict):
@@ -62,13 +60,6 @@ def start_default_runtime(
         screen_watch_enabled=screen_watch_enabled,
         edge_cache_enabled=edge_cache_config.enabled,
         memory_events_enabled=memory_detector.config.enabled,
-    )
-    runtime.threads.append(
-        start_dialogue_context_worker(
-            machine=machine,
-            dialogue=dialogue,
-            use_proactive=use_proactive,
-        )
     )
     runtime.threads.append(
         start_screen_cache_worker(

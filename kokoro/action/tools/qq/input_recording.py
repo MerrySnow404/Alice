@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from kokoro.core import lifecycle_debug
+from kokoro.action.tools.qq import reply_trace
 from kokoro.action.tools.qq.environment import QQConversationState
 from kokoro.action.tools.qq.helpers import (
     _looks_like_search_request,
@@ -138,5 +139,11 @@ def record_sent_decision(
             "qq.record_sent.self_message_buffered",
             conversation_id=decision.conversation_id,
             message=decision.message,
+            reason=decision.reason,
+        )
+        reply_trace.mark(
+            decision.conversation_id,
+            "recorded",
+            message_chars=len(decision.message),
             reason=decision.reason,
         )

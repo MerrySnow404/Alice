@@ -433,14 +433,22 @@ class LifeRuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(memory.maintenance_calls, 1)
 
     def test_life_runtime_prompt_trace_writes_llm_parse_and_tool_plan(self) -> None:
-        response = json.dumps(
+        tick = json.dumps(
             {
                 "thinking_intensity": 50,
-                "action_plan": {"actions": [{"id": "t", "tool": "get_current_time", "args": {}}]},
+                "action_intent": "查一下当前时间，把时间当作这一现场的材料。",
+            }
+        )
+        select = json.dumps(
+            {
+                "action_plan": {
+                    "reason": "把时间检查意向翻译成一次可用能力调用。",
+                    "actions": [{"id": "t", "tool": "get_current_time", "args": {}}],
+                }
             }
         )
         session = DummySession()
-        llm = FakeLlm(response)
+        llm = FakeLlm(["compressed context", tick, select])
         with tempfile.TemporaryDirectory() as tmp:
             trace_root = Path(tmp) / "prompt_trace"
             runtime = LifeRuntime(
@@ -455,7 +463,7 @@ class LifeRuntimeTests(unittest.TestCase):
                 root=Path(tmp),
             )
             runtime.submit(input_events.build_text_event("new information", source="debug"))
-            runtime.tick_once()
+            result = runtime.tick_once()
 
             trace_dirs = [path for path in trace_root.iterdir() if path.is_dir()]
 
@@ -464,12 +472,32 @@ class LifeRuntimeTests(unittest.TestCase):
             self.assertTrue((trace_dirs[0] / "parsed.json").exists())
             self.assertTrue((trace_dirs[0] / "tool_plan.json").exists())
             self.assertIn("get_current_time", (trace_dirs[0] / "tool_plan.json").read_text(encoding="utf-8"))
+            self.assertIn("查一下当前时间", (trace_dirs[0] / "parsed.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(result.action_plan_status, "executed")
+        self.assertEqual(result.selection_phase, "plan")
 
     def test_life_runtime_feeds_tool_results_back_in_same_tick(self) -> None:
         initial = json.dumps(
             {
                 "thinking_intensity": 50,
-                "action_plan": {"actions": [{"id": "t", "tool": "get_current_time", "args": {}}]},
+                "action_intent": "查一下当前时间，把工具返回当作同一现场的材料。",
+            }
+        )
+        selected = json.dumps(
+            {
+                "action_plan": {
+                    "reason": "把时间检查意向翻译成一次可用能力调用。",
+                    "actions": [
+                        {
+                            "id": "t",
+                            "tool": "get_current_time",
+                            "args": {},
+                            "parallel": True,
+                            "result_policy": "feed_back",
+                        }
+                    ],
+                }
             }
         )
         followup = json.dumps(
@@ -482,7 +510,7 @@ class LifeRuntimeTests(unittest.TestCase):
             }
         )
         session = DummySession()
-        llm = FakeLlm(["compressed context", initial, followup])
+        llm = FakeLlm(["compressed context", initial, selected, followup])
         with tempfile.TemporaryDirectory() as tmp:
             runtime = LifeRuntime(
                 session=session,
@@ -496,9 +524,13 @@ class LifeRuntimeTests(unittest.TestCase):
             self.assertIn("same_tick_tool_results", runtime.compactor.tool_results_digest())
 
         functions = [call[1]["function"] for call in llm.calls]
-        self.assertEqual(functions, ["life_context_compact", "life_tick", "life_tick"])
+        self.assertEqual(
+            functions,
+            ["life_context_compact", "life_tick", "life_tool_select", "life_tick"],
+        )
         self.assertTrue(result.patch_applied)
         self.assertEqual(result.thinking_intensity, 65)
+        self.assertEqual(result.action_plan_status, "executed")
         self.assertIn("returned time", session.inner_stream.text)
 
     def test_life_runtime_time_context_includes_event_batch_age(self) -> None:
@@ -601,6 +633,122 @@ class LifeRuntimeTests(unittest.TestCase):
         prompt_text = "\n".join(str(message.get("content", "")) for message in llm.calls[-1][0])
         self.assertEqual(options["max_tokens"], 222)
         self.assertIn('max_chars="666"', prompt_text)
+
+    def test_life_tick_and_tool_select_carry_recent_qq_trace(self) -> None:
+        thought_response = json.dumps({"thinking_intensity": 35, "notes": "answer the private message"})
+        tool_response = json.dumps(
+            {"action_plan": {"actions": [{"tool": "send_qq_message", "args": {"message": "我在。"}}]}}
+        )
+        session = DummySession()
+        llm = FakeLlm([thought_response, tool_response])
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = LifeRuntime(
+                session=session,
+                section={"enabled": True, "local_thinking": {"enabled": True}},
+                llm=llm,
+                root=Path(tmp),
+            )
+            runtime.submit(
+                input_events.build_chat_environment_event(
+                    "真冬: 喂喂喂",
+                    source="qq",
+                    metadata={
+                        "message_type": "private",
+                        "conversation_id": "private:10001",
+                        "trace_id": "qq-trace-a",
+                    },
+                    priority="high",
+                )
+            )
+            runtime.tick_once()
+            tick_options = llm.calls[-1][1]
+            self.assertEqual(tick_options["function"], "life_tick")
+            self.assertEqual(tick_options["trace_id"], "qq-trace-a")
+            self.assertEqual(
+                runtime.action_runtime.tool_context["recent_qq_conversation_id"],
+                "private:10001",
+            )
+            self.assertEqual(
+                runtime.action_runtime.tool_context["recent_qq_trace_id"],
+                "qq-trace-a",
+            )
+            with mock.patch.object(
+                runtime,
+                "_resolve_available_actions",
+                return_value={"send_qq_message"},
+            ):
+                plan = runtime._select_action_plan(
+                    action_intent="回真冬一句",
+                    inner_stream="",
+                    time_context="",
+                    digest="",
+                )
+
+        self.assertTrue(plan)
+        select_options = llm.calls[-1][1]
+        self.assertEqual(select_options["function"], "life_tool_select")
+        self.assertEqual(select_options["trace_id"], "qq-trace-a")
+
+    def test_life_tick_trace_stays_with_its_own_conversation(self) -> None:
+        session = DummySession()
+        llm = FakeLlm(json.dumps({"thinking_intensity": 20, "notes": "quiet"}))
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = LifeRuntime(
+                session=session,
+                section={"enabled": True, "local_thinking": {"enabled": True}},
+                llm=llm,
+                root=Path(tmp),
+            )
+            runtime.submit(
+                input_events.build_chat_environment_event(
+                    "真冬: 第一条",
+                    source="qq",
+                    metadata={
+                        "message_type": "private",
+                        "conversation_id": "private:10001",
+                        "trace_id": "qq-trace-a",
+                    },
+                    priority="high",
+                )
+            )
+            runtime.tick_once()
+            first_options = llm.calls[-1][1]
+            runtime.submit(
+                input_events.build_chat_environment_event(
+                    "另一位: 第二条",
+                    source="qq",
+                    metadata={
+                        "message_type": "private",
+                        "conversation_id": "private:20002",
+                        "trace_id": "qq-trace-b",
+                    },
+                    priority="high",
+                )
+            )
+            runtime.tick_once()
+            second_options = llm.calls[-1][1]
+            runtime.submit(input_events.build_time_tick_event())
+            runtime.tick_once()
+            quiet_options = llm.calls[-1][1]
+            runtime.submit(
+                input_events.build_chat_environment_event(
+                    "群里: 第三条",
+                    source="qq",
+                    metadata={
+                        "message_type": "group",
+                        "conversation_id": "group:30003",
+                        "trace_id": "qq-trace-group",
+                    },
+                )
+            )
+            runtime.tick_once()
+            group_options = llm.calls[-1][1]
+
+        self.assertEqual(first_options["trace_id"], "qq-trace-a")
+        self.assertEqual(second_options["trace_id"], "qq-trace-b")
+        self.assertNotIn("trace_id", quiet_options)
+        self.assertNotIn("trace_id", group_options)
+
 
     def test_life_runtime_defers_memory_core_when_input_arrives_during_idle_tick(self) -> None:
         response = json.dumps({"thinking_intensity": 40, "notes": "idle thought"})
@@ -860,16 +1008,18 @@ class LifeRuntimeTests(unittest.TestCase):
             result = runtime.tick_once()
 
         self.assertIsNone(result.action_plan)
+        self.assertEqual(result.selection_phase, "no_intent")
 
-    def test_life_runtime_reports_rejected_action_plan_status(self) -> None:
+    def test_life_runtime_ignores_action_plan_emitted_by_life_tick(self) -> None:
         response = json.dumps(
             {
                 "thinking_intensity": 50,
-                "action_plan": {"actions": [{"id": "w", "tool": "write_conversation_memory", "args": {}}]},
+                "inner_stream_patch": {"patches": [{"op": "append", "text": "I keep the thread in view."}]},
+                "action_plan": {"actions": [{"id": "t", "tool": "get_current_time", "args": {}}]},
             }
         )
         session = DummySession()
-        llm = FakeLlm(response)
+        llm = FakeLlm(["compressed context", response])
         with tempfile.TemporaryDirectory() as tmp:
             runtime = LifeRuntime(
                 session=session,
@@ -877,11 +1027,126 @@ class LifeRuntimeTests(unittest.TestCase):
                 llm=llm,
                 root=Path(tmp),
             )
-            runtime.submit(input_events.build_text_event("new information", source="debug"))
-            result = runtime.tick_once()
+            with mock.patch.object(life_runtime_mod.lifecycle_debug, "log") as log:
+                runtime.submit(input_events.build_text_event("new information", source="debug"))
+                result = runtime.tick_once()
 
+        functions = [call[1]["function"] for call in llm.calls]
+        events = [call.args[0] for call in log.call_args_list if call.args]
+        tick_done = [
+            call for call in log.call_args_list if call.args and call.args[0] == "life.runtime.tick_done"
+        ][-1]
+        self.assertEqual(functions, ["life_context_compact", "life_tick"])
+        self.assertIsNone(result.action_plan)
+        self.assertEqual(result.action_plan_status, "")
+        self.assertEqual(result.selection_phase, "no_intent")
+        self.assertIn("life.runtime.direct_action_plan_ignored", events)
+        self.assertIn("life.runtime.action_intent.none", events)
+        self.assertNotIn("life.runtime.action_plan.execute", events)
+        self.assertEqual(tick_done.kwargs["selection_phase"], "no_intent")
+        self.assertFalse(tick_done.kwargs["has_action_intent"])
+
+    def test_life_runtime_records_tool_select_without_plan(self) -> None:
+        tick = json.dumps(
+            {
+                "thinking_intensity": 45,
+                "action_intent": "想确认一下这条线索有没有对应能力。",
+            }
+        )
+        select = json.dumps({"notes": "当前可用能力无法表达这个行动意向。"})
+        session = DummySession()
+        llm = FakeLlm(["compressed context", tick, select])
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = LifeRuntime(
+                session=session,
+                section={"enabled": True, "local_thinking": {"enabled": True}},
+                llm=llm,
+                root=Path(tmp),
+            )
+            with mock.patch.object(life_runtime_mod.lifecycle_debug, "log") as log:
+                runtime.submit(input_events.build_text_event("new information", source="debug"))
+                result = runtime.tick_once()
+
+        no_plan = [
+            call for call in log.call_args_list if call.args and call.args[0] == "life.runtime.tool_select.no_plan"
+        ]
+        self.assertEqual(result.selection_phase, "no_plan")
+        self.assertIsNone(result.action_plan)
+        self.assertEqual(result.action_plan_status, "")
+        self.assertEqual(len(no_plan), 1)
+        self.assertEqual(no_plan[0].kwargs["reason"], "empty_plan")
+        self.assertEqual(no_plan[0].kwargs["stage"], "tick")
+
+    def test_life_runtime_reports_rejected_action_plan_status(self) -> None:
+        tick = json.dumps(
+            {
+                "thinking_intensity": 50,
+                "action_intent": "把这段内在线索直接写进对话记忆。",
+            }
+        )
+        select = json.dumps(
+            {
+                "action_plan": {
+                    "actions": [{"id": "w", "tool": "write_conversation_memory", "args": {}}],
+                }
+            }
+        )
+        session = DummySession()
+        llm = FakeLlm(["compressed context", tick, select])
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = LifeRuntime(
+                session=session,
+                section={"enabled": True, "local_thinking": {"enabled": True}},
+                llm=llm,
+                root=Path(tmp),
+            )
+            with mock.patch.object(life_runtime_mod.lifecycle_debug, "log") as log:
+                runtime.submit(input_events.build_text_event("new information", source="debug"))
+                result = runtime.tick_once()
+
+        phases = [
+            call for call in log.call_args_list if call.args and call.args[0] == "life.runtime.action_plan.phase"
+        ]
         self.assertEqual(result.action_plan_status, "rejected")
         self.assertIn("not available", result.action_plan_error)
+        self.assertEqual(result.selection_phase, "plan")
+        self.assertEqual(len(phases), 1)
+        self.assertEqual(phases[0].kwargs["phase"], "rejected")
+
+    def test_life_runtime_logs_executed_action_plan_phase(self) -> None:
+        tick = json.dumps({"thinking_intensity": 40, "action_intent": "查一下当前时间。"})
+        select = json.dumps(
+            {
+                "action_plan": {
+                    "actions": [{"id": "t", "tool": "get_current_time", "args": {}}],
+                }
+            }
+        )
+        session = DummySession()
+        llm = FakeLlm(["compressed context", tick, select])
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = LifeRuntime(
+                session=session,
+                section={
+                    "enabled": True,
+                    "local_thinking": {"enabled": True},
+                    "tool_followup_rounds": 0,
+                },
+                llm=llm,
+                root=Path(tmp),
+            )
+            with mock.patch.object(life_runtime_mod.lifecycle_debug, "log") as log:
+                runtime.submit(input_events.build_text_event("new information", source="debug"))
+                result = runtime.tick_once()
+
+        phases = [
+            call for call in log.call_args_list if call.args and call.args[0] == "life.runtime.action_plan.phase"
+        ]
+        self.assertEqual(result.action_plan_status, "executed")
+        self.assertEqual(len(phases), 1)
+        self.assertEqual(phases[0].kwargs["phase"], "executed")
+        self.assertEqual(phases[0].kwargs["tools"], ["get_current_time"])
+        self.assertEqual(phases[0].kwargs["result_count"], 1)
 
     def test_local_thinking_openai_style_uses_chat_completions(self) -> None:
         thinker = LocalThinking(
@@ -934,15 +1199,15 @@ class LifeRuntimeTests(unittest.TestCase):
         thinker = LocalThinking(
             {
                 "enabled": True,
-                "primary_model": "deepseek-v4-flash",
-                "auxiliary_model": "qwen2.5:7b",
+                "primary_model": "deepseek-v4.1-flash",
+                "auxiliary_model": "deepseek-v4.1-pro",
             }
         )
 
-        self.assertEqual(thinker._model_for_function("life_tick"), "deepseek-v4-flash")
-        self.assertEqual(thinker._model_for_function("life_tool_select"), "deepseek-v4-flash")
-        self.assertEqual(thinker._model_for_function("life_context_compact"), "qwen2.5:7b")
-        self.assertEqual(thinker._model_for_function("memory_experience_workspace"), "qwen2.5:7b")
+        self.assertEqual(thinker._model_for_function("life_tick"), "deepseek-v4.1-flash")
+        self.assertEqual(thinker._model_for_function("life_tool_select"), "deepseek-v4.1-flash")
+        self.assertEqual(thinker._model_for_function("life_context_compact"), "deepseek-v4.1-pro")
+        self.assertEqual(thinker._model_for_function("memory_experience_workspace"), "deepseek-v4.1-pro")
 
     def test_local_thinking_priority_queue_runs_life_tick_before_memory(self) -> None:
         thinker = LocalThinking(
@@ -1039,6 +1304,59 @@ class LifeRuntimeTests(unittest.TestCase):
         self.assertIn("life_runtime_debug_memory_candidate", script)
         self.assertNotIn("--force-memory-tool", script)
         self.assertNotIn("life_debug.force_memory_tool", script)
+
+    def test_life_debug_script_fixture_protocol_drives_scripted_llm(self) -> None:
+        from scripts import run_life_runtime_debug
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture_path = Path(tmp) / "fixture.json"
+            fixture_path.write_text(
+                json.dumps(
+                    {
+                        "life_tick": [
+                            {"thinking_intensity": 40, "action_intent": "check the time"},
+                            {"thinking_intensity": 30},
+                        ],
+                        "life_tool_select": [{"notes": "no plan"}],
+                        "life_context_compact": "compact fixture",
+                        "life_tick_json_repair": {"thinking_intensity": 30},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            fixture = run_life_runtime_debug.load_script_fixture(fixture_path)
+
+        llm = run_life_runtime_debug.ScriptedLifeLlm(fixture)
+
+        first = json.loads(llm.chat([], {"function": "life_tick"}))
+        second = json.loads(llm.chat([], {"function": "life_tick"}))
+        third = json.loads(llm.chat([], {"function": "life_tick"}))
+        tool_select = json.loads(llm.chat([], {"function": "life_tool_select"}))
+
+        self.assertEqual(first["thinking_intensity"], 40)
+        self.assertEqual(second["thinking_intensity"], 30)
+        self.assertEqual(third["thinking_intensity"], 30)
+        self.assertEqual(tool_select["notes"], "no plan")
+        self.assertEqual(llm.chat([], {"function": "life_context_compact"}), "compact fixture")
+        self.assertEqual(
+            sorted(fixture),
+            ["life_context_compact", "life_tick", "life_tick_json_repair", "life_tool_select"],
+        )
+
+    def test_life_debug_fixture_files_match_manifest(self) -> None:
+        from scripts import run_life_runtime_debug
+
+        fixture_dir = Path(__file__).resolve().parent / "fixtures" / "life_debug"
+        manifest = json.loads((fixture_dir / "manifest.json").read_text(encoding="utf-8"))
+        manifest_files = {str(item["file"]) for item in manifest["fixtures"]}
+        fixture_files = {path.name for path in fixture_dir.glob("*.json") if path.name != "manifest.json"}
+
+        self.assertEqual(manifest_files, fixture_files)
+        for item in manifest["fixtures"]:
+            fixture = run_life_runtime_debug.load_script_fixture(fixture_dir / str(item["file"]))
+            self.assertIn("life_tick", fixture)
+            self.assertTrue(all(isinstance(response, str) for responses in fixture.values() for response in responses))
 
     def test_life_debug_analyzer_reports_continuity_evidence(self) -> None:
         from scripts.analyze_life_runtime_debug import analyze_run
@@ -1232,7 +1550,7 @@ class LifeRuntimeTests(unittest.TestCase):
         self.assertEqual(results, {"a": "done:first", "b": "done:second"})
         self.assertLess(elapsed, 0.09)
 
-    def test_chat_session_life_runtime_primary_skips_old_autonomous_loop(self) -> None:
+    def test_chat_session_starts_life_runtime_when_enabled(self) -> None:
         class FakeLifeRuntime:
             def __init__(self, *, session, section):
                 self.session = session
@@ -1247,7 +1565,7 @@ class LifeRuntimeTests(unittest.TestCase):
                 self.started = True
 
         with (
-            mock.patch("kokoro.core.config.life_runtime_config", return_value={"enabled": True, "primary": True}),
+            mock.patch("kokoro.core.config.life_runtime_config", return_value={"enabled": True}),
             mock.patch("kokoro.life.LifeRuntime", FakeLifeRuntime),
         ):
             session = ChatSession(
@@ -1260,16 +1578,17 @@ class LifeRuntimeTests(unittest.TestCase):
                 emotion=object(),
             )
 
+        event = session.record_input_event("direct debug input", source="debug")
+
         self.assertIsInstance(session.life_runtime, FakeLifeRuntime)
         self.assertTrue(session.life_runtime.started)
-        self.assertIsNone(session.inner_stream_loop)
-        self.assertIsNone(session.autonomous_step)
+        self.assertEqual(session.life_runtime.submitted[-1], event)
 
-    def test_chat_session_primary_life_runtime_keeps_tool_runtime_without_old_loop(self) -> None:
+    def test_chat_session_life_runtime_attaches_tool_runtime(self) -> None:
         with (
             mock.patch(
                 "kokoro.core.config.life_runtime_config",
-                return_value={"enabled": True, "primary": True, "local_thinking": {"enabled": False}},
+                return_value={"enabled": True, "local_thinking": {"enabled": False}},
             ),
             mock.patch("kokoro.life.runtime.LifeRuntime.start", lambda self: None),
         ):
@@ -1286,12 +1605,49 @@ class LifeRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(session.life_runtime)
         self.assertIsNotNone(session.life_runtime.action_runtime)
         self.assertIn("get_current_time", session.life_runtime._available_actions)
-        self.assertIsNone(session.inner_stream_loop)
-        self.assertIsNone(session.autonomous_step)
+
+    def test_chat_session_disabled_life_runtime_does_not_fall_back(self) -> None:
+        with mock.patch(
+            "kokoro.core.config.life_runtime_config",
+            return_value={"enabled": False, "primary": False},
+        ):
+            session = ChatSession(
+                character_id="life_test",
+                character_data={"name": "Life Test"},
+                memory_backend=DummyMemoryBackend(),
+                memory_system=object(),
+                inner_stream=DummyStream("I am here."),
+                cognition=object(),
+                emotion=object(),
+            )
+
+        event = session.record_input_event("direct debug input", source="debug")
+
+        self.assertIsNone(session.life_runtime)
+        self.assertFalse(hasattr(session, "inner_stream_loop"))
+        self.assertFalse(hasattr(session, "autonomous_step"))
+        self.assertIn(event, session.event_bus.snapshot())
+
+    def test_chat_session_auto_life_runtime_disabled_skips_creation(self) -> None:
+        with mock.patch("kokoro.core.config.life_runtime_config", return_value={"enabled": True}):
+            session = ChatSession(
+                character_id="life_test",
+                character_data={"name": "Life Test"},
+                memory_backend=DummyMemoryBackend(),
+                memory_system=object(),
+                inner_stream=DummyStream("I am here."),
+                cognition=object(),
+                emotion=object(),
+                auto_life_runtime=False,
+            )
+
+        self.assertIsNone(session.life_runtime)
+        self.assertFalse(hasattr(session, "inner_stream_loop"))
+        self.assertFalse(hasattr(session, "autonomous_step"))
 
     def test_chat_session_injected_life_runtime_receives_event_bus_inputs(self) -> None:
         class FakeLifeRuntime:
-            section = {"primary": True}
+            section = {"primary": False}
 
             def __init__(self) -> None:
                 self.submitted = []
@@ -1319,8 +1675,8 @@ class LifeRuntimeTests(unittest.TestCase):
         event = session.record_input_event("direct debug input", source="debug")
 
         self.assertTrue(runtime.started)
-        self.assertIsNone(session.inner_stream_loop)
-        self.assertIsNone(session.autonomous_step)
+        self.assertFalse(hasattr(session, "inner_stream_loop"))
+        self.assertFalse(hasattr(session, "autonomous_step"))
         self.assertEqual(runtime.submitted[-1], event)
 
     def test_expression_intent_does_not_overwrite_explicit_tool_message(self) -> None:

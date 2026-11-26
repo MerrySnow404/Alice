@@ -106,7 +106,7 @@ def llm_url() -> str:
 
 
 def llm_model() -> str:
-    return get("llm_model", "deepseek-v4-flash")
+    return get("llm_model", "deepseek-v4.1-flash")
 
 
 def dialogue_model() -> str:
@@ -158,7 +158,7 @@ def charglm_api_key() -> str:
 
 
 def deepseek_url() -> str:
-    return "https://api.deepseek.com"
+    return get("deepseek_base_url", "https://api.deepseek.com")
 
 
 def is_deepseek_model(model: str) -> bool:
@@ -373,29 +373,8 @@ def inner_stream_search_config() -> dict:
     return section
 
 
-def autonomous_step_config() -> dict:
-    section = get("autonomous_step", {})
-    if not isinstance(section, dict):
-        section = {}
-    return section
-
-
 def life_runtime_config() -> dict:
     section = get("life_runtime", {})
-    if not isinstance(section, dict):
-        section = {}
-    return section
-
-
-def inner_memory_config() -> dict:
-    section = get("inner_memory", {})
-    if not isinstance(section, dict):
-        section = {}
-    return section
-
-
-def inner_cognition_config() -> dict:
-    section = get("inner_cognition", {})
     if not isinstance(section, dict):
         section = {}
     return section

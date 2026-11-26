@@ -1,0 +1,14 @@
+{
+  "life_tick": {
+    "thinking_intensity": 48,
+    "action_intent": "把这段内在线索直接写进对话记忆。"
+  },
+  "life_tool_select": {
+    "action_plan": {
+      "reason": "fixture returns an action that is not available in this runtime",
+      "actions": [
+        {"id": "memory_write", "tool": "write_conversation_memory", "args": {}}
+      ]
+    }
+  }
+}

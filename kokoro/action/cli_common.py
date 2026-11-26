@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Shared helpers for CLI runtimes.
 
 CLI owns microphone/STT orchestration. Chat, memory, model routing, and TTS
@@ -78,7 +78,6 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--no-stt", action="store_true", help="Disable microphone/STT input")
     parser.add_argument("--no-tts", action="store_true", help="Disable speech output")
     parser.add_argument("--no-portrait", action="store_true", help="Disable portrait overlay")
-    parser.add_argument("--no-proactive", action="store_true", help="Disable proactive dialogue")
     parser.add_argument("--no-screen-watch", action="store_true", help="Disable screen context watcher")
     parser.add_argument("--no-tools", action="store_true", help="Disable tool calling (use legacy regex commands)")
     parser.add_argument("--debug-input", action="store_true", help="Enable persistent local JSONL debug input")
@@ -120,6 +119,16 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--guide-event", action="append", default=[], help="Life debug mode: timed guide event as seconds:text")
     parser.add_argument("--memory-event", action="append", default=[], help="Life debug mode: timed memory candidate as seconds:text")
     parser.add_argument("--real-memory", action="store_true", help="Life debug mode: use configured memory backend")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Life debug mode: scripted LLM, no vector memory, no QQ server, no web search daemon (no real services)",
+    )
+    parser.add_argument(
+        "--script-fixture",
+        default="",
+        help="Life debug mode: JSON fixture of scripted LLM responses keyed by function name (implies scripted mode)",
+    )
     args = parser.parse_args()
     if args.text:
         args.output_mode = "text"

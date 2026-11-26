@@ -1,4 +1,6 @@
-# 自主系统 Roadmap
+# 自主系统 Roadmap（历史）
+
+> 本文是早期自主系统重构路线记录。其中 `autonomous_step`、`inner_memory`、`inner_cognition` 已被 LifeRuntime 统一行动路径取代，不再作为启动配置使用。当前架构见 [AI 生命体运行架构重构方案](life_runtime_redesign.md)。
 
 路线目标：把现有对话中心路径收束为生命周期架构：
 

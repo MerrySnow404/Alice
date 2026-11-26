@@ -67,6 +67,7 @@ class MemoryRecordDraft:
     evidence: list[dict[str, Any]] = field(default_factory=list)
     related_memory_ids: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    write_key: str = ""
 
 
 @dataclass

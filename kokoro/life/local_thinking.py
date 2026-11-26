@@ -6,6 +6,7 @@ import json
 import queue
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -22,10 +23,43 @@ class _QueuedCall:
     sequence: int
     messages: list[dict] = field(compare=False)
     options: dict[str, Any] = field(compare=False)
+    endpoint: str = field(default="", compare=False)
+    request_id: str = field(default="", compare=False)
+    coalesce_key: str = field(default="", compare=False)
+    enqueued_at: float = field(default=0.0, compare=False)
+    started_at: float = field(default=0.0, compare=False)
+    started: bool = field(default=False, compare=False)
     done: threading.Event = field(default_factory=threading.Event, compare=False)
     content: str = field(default="", compare=False)
     error: BaseException | None = field(default=None, compare=False)
     cancelled: bool = field(default=False, compare=False)
+
+
+@dataclass(frozen=True)
+class _EndpointSpec:
+    key: str
+    label: str
+    base_url: str
+    api_style: str
+    model: str
+
+
+@dataclass
+class _EndpointState:
+    """One physical upstream endpoint with its own queue and worker."""
+
+    key: str
+    label: str
+    base_url: str
+    api_style: str
+    queue: queue.PriorityQueue[_QueuedCall] = field(default_factory=queue.PriorityQueue)
+    pending_by_key: dict[str, _QueuedCall] = field(default_factory=dict)
+    pending: dict[str, _QueuedCall] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    worker_lock: threading.Lock = field(default_factory=threading.Lock)
+    worker: threading.Thread | None = None
+    worker_starts: int = 0
+    last_worker_exit_at: float = 0.0
 
 
 class LocalThinking:
@@ -33,6 +67,10 @@ class LocalThinking:
 
     It deliberately does not decide when thinking is important.  The prompts
     ask the LLM to decide; runtime only provides a fast model path.
+
+    Calls are queued per *actual* upstream endpoint.  A slow local auxiliary
+    request therefore cannot delay a foreground DeepSeek tick, while calls that
+    share an endpoint still honour priority and coalescing.
     """
 
     def __init__(self, section: dict[str, Any] | None = None) -> None:
@@ -43,8 +81,8 @@ class LocalThinking:
         self.auxiliary_model = str(
             section.get("auxiliary_model")
             or section.get("local_model")
-            or cfg.stt_refine_model()
-            or "qwen2.5:7b"
+            or section.get("model")
+            or self.primary_model
         ).strip()
         # Kept for compatibility with callers that inspect the selected model.
         self.model = self.primary_model
@@ -54,13 +92,10 @@ class LocalThinking:
         self.timeout = int(section.get("timeout", 20) or 20)
         self.temperature = float(section.get("temperature", 0.4) or 0.4)
         self.queue_enabled = bool(section.get("priority_queue", True))
-        self._queue: queue.PriorityQueue[_QueuedCall] = queue.PriorityQueue()
         self._sequence = 0
         self._sequence_lock = threading.Lock()
-        self._worker_lock = threading.Lock()
-        self._worker: threading.Thread | None = None
-        self._pending_lock = threading.Lock()
-        self._pending_by_key: dict[str, _QueuedCall] = {}
+        self._endpoints_lock = threading.Lock()
+        self._endpoints: dict[str, _EndpointState] = {}
 
     def chat(self, messages: list[dict], options: dict[str, Any] | None = None) -> str:
         if not self.enabled:
@@ -68,75 +103,254 @@ class LocalThinking:
         options = dict(options or {})
         if self.queue_enabled and not bool(options.get("bypass_priority_queue", False)):
             return self._chat_queued(messages, options)
-        return self._chat_now(messages, options)
+        return self._chat_bypass(messages, options)
 
     def _chat_queued(self, messages: list[dict], options: dict[str, Any]) -> str:
-        self._ensure_worker()
+        function = str(options.get("function") or "life_local_thinking")
+        spec = self._endpoint_spec(function, options)
+        state = self._endpoint_state(spec)
         with self._sequence_lock:
             self._sequence += 1
             sequence = self._sequence
-        function = str(options.get("function") or "life_local_thinking")
+        request_id = f"{spec.label}-{sequence}"
         call = _QueuedCall(
             priority=_priority_for_function(function, options),
             sequence=sequence,
             messages=messages,
             options=options,
+            endpoint=spec.key,
+            request_id=request_id,
+            coalesce_key=_coalesce_key_for_function(function, options),
+            enqueued_at=time.monotonic(),
         )
-        coalesce_key = _coalesce_key_for_function(function, options)
-        if coalesce_key:
-            with self._pending_lock:
-                previous = self._pending_by_key.get(coalesce_key)
+        if call.coalesce_key:
+            with state.lock:
+                previous = state.pending_by_key.get(call.coalesce_key)
                 if previous is not None and not previous.done.is_set():
                     previous.cancelled = True
                     previous.done.set()
                     lifecycle_debug.log(
                         "life.local_thinking.coalesced",
+                        phase="coalesced",
                         function=function,
-                        coalesce_key=coalesce_key,
+                        coalesce_key=call.coalesce_key,
                         cancelled_sequence=previous.sequence,
+                        cancelled_request_id=previous.request_id,
                         sequence=sequence,
+                        request_id=request_id,
+                        endpoint=spec.key,
+                        endpoint_label=spec.label,
+                        base_url=spec.base_url,
+                        api_style=spec.api_style,
                     )
-                self._pending_by_key[coalesce_key] = call
+                state.pending_by_key[call.coalesce_key] = call
+        with state.lock:
+            state.pending[request_id] = call
         lifecycle_debug.log(
             "life.local_thinking.queued",
+            phase="queued",
             function=function,
             priority=call.priority,
             sequence=sequence,
-            queue_size=self._queue.qsize(),
+            request_id=request_id,
+            endpoint=spec.key,
+            endpoint_label=spec.label,
+            base_url=spec.base_url,
+            api_style=spec.api_style,
+            model=spec.model,
+            queue_size=state.queue.qsize() + 1,
+            endpoint_pending=len(state.pending),
+            trace_id=_trace_id_from_options(options),
+            wait_timeout_seconds=_wait_timeout(options),
         )
-        self._queue.put(call)
-        call.done.wait()
+        state.queue.put(call)
+        self._ensure_worker()
+        self._wait_for_call(state, call)
         if call.error is not None:
             raise call.error
         return call.content
 
-    def _ensure_worker(self) -> None:
-        with self._worker_lock:
-            if self._worker and self._worker.is_alive():
-                return
-            self._worker = threading.Thread(
-                target=self._run_worker,
-                daemon=True,
-                name=f"life-local-thinking-{self.model}",
-            )
-            self._worker.start()
+    def _chat_bypass(self, messages: list[dict], options: dict[str, Any]) -> str:
+        function = str(options.get("function") or "life_local_thinking")
+        spec = self._endpoint_spec(function, options)
+        with self._sequence_lock:
+            self._sequence += 1
+            sequence = self._sequence
+        request_id = f"{spec.label}-direct-{sequence}"
+        direct_options = dict(options)
+        direct_options["_request_id"] = request_id
+        direct_options["_queued_at"] = time.monotonic()
+        return self._chat_now(messages, direct_options)
 
-    def _run_worker(self) -> None:
+    def _wait_for_call(self, state: _EndpointState, call: _QueuedCall) -> None:
+        """Wait for one call without hanging if its worker exited unexpectedly."""
+
+        while not call.done.wait(timeout=0.2):
+            with state.worker_lock:
+                worker = state.worker
+            if worker is not None:
+                continue
+            if state.worker_starts <= 0:
+                # A caller may deliberately suppress worker startup in tests.
+                continue
+            if state.last_worker_exit_at and call.enqueued_at > state.last_worker_exit_at:
+                # This call was queued after the previous worker stopped; start a
+                # fresh worker instead of failing a request that never belonged
+                # to the failed generation.
+                self._ensure_worker()
+                continue
+            error = RuntimeError(
+                f"local thinking worker for endpoint {state.key!r} exited before request completed"
+            )
+            lifecycle_debug.log(
+                "life.local_thinking.worker_exit_unexpected",
+                phase="worker_exit",
+                endpoint=state.key,
+                endpoint_label=state.label,
+                request_id=call.request_id,
+                error=str(error),
+            )
+            self._fail_endpoint_calls(state, error)
+            self._ensure_worker()
+            break
+
+    def _ensure_worker(self) -> None:
+        for state in self._endpoint_snapshot():
+            self._ensure_endpoint_worker(state)
+
+    def _ensure_endpoint_worker(self, state: _EndpointState) -> None:
+        with state.worker_lock:
+            if state.worker is not None and state.worker.is_alive():
+                return
+            state.worker_starts += 1
+            worker = threading.Thread(
+                target=self._run_worker,
+                args=(state,),
+                daemon=True,
+                name=f"life-local-thinking-{state.label}-{state.worker_starts}",
+            )
+            state.worker = worker
+            worker.start()
+            lifecycle_debug.log(
+                "life.local_thinking.worker_start",
+                phase="worker_start",
+                endpoint=state.key,
+                endpoint_label=state.label,
+                base_url=state.base_url,
+                api_style=state.api_style,
+                worker=worker.name,
+                worker_starts=state.worker_starts,
+                queue_size=state.queue.qsize(),
+            )
+
+    def _run_worker(self, state: _EndpointState) -> None:
+        current = threading.current_thread()
+        try:
+            while True:
+                call = state.queue.get()
+                try:
+                    if call.cancelled:
+                        call.done.set()
+                        continue
+                    call.started = True
+                    call.started_at = time.monotonic()
+                    worker_options = dict(call.options)
+                    worker_options["_request_id"] = call.request_id
+                    worker_options["_queued_at"] = call.enqueued_at
+                    try:
+                        call.content = self._chat_now(call.messages, worker_options)
+                    except BaseException as exc:
+                        call.error = exc
+                finally:
+                    self._finish_call(state, call)
+                    if not call.done.is_set():
+                        call.done.set()
+                    state.queue.task_done()
+        except BaseException as exc:
+            lifecycle_debug.log(
+                "life.local_thinking.worker_exit",
+                phase="worker_exit",
+                endpoint=state.key,
+                endpoint_label=state.label,
+                worker=current.name,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            self._fail_endpoint_calls(state, exc)
+        finally:
+            with state.worker_lock:
+                if state.worker is current:
+                    state.last_worker_exit_at = time.monotonic()
+                    state.worker = None
+
+    def _finish_call(self, state: _EndpointState, call: _QueuedCall) -> None:
+        with state.lock:
+            state.pending.pop(call.request_id, None)
+            if call.coalesce_key and state.pending_by_key.get(call.coalesce_key) is call:
+                state.pending_by_key.pop(call.coalesce_key, None)
+
+    def _fail_endpoint_calls(self, state: _EndpointState, exc: BaseException) -> None:
         while True:
-            call = self._queue.get()
             try:
-                if not call.cancelled:
-                    call.content = self._chat_now(call.messages, call.options)
-            except BaseException as exc:
-                call.error = exc
-            finally:
-                coalesce_key = _coalesce_key_for_function(str(call.options.get("function") or ""), call.options)
-                if coalesce_key:
-                    with self._pending_lock:
-                        if self._pending_by_key.get(coalesce_key) is call:
-                            self._pending_by_key.pop(coalesce_key, None)
-                call.done.set()
-                self._queue.task_done()
+                call = state.queue.get_nowait()
+            except queue.Empty:
+                break
+            call.cancelled = True
+            call.error = exc
+            self._finish_call(state, call)
+            call.done.set()
+            state.queue.task_done()
+        with state.lock:
+            pending = list(state.pending.values())
+            state.pending.clear()
+            state.pending_by_key.clear()
+        for call in pending:
+            if call.done.is_set():
+                continue
+            call.cancelled = True
+            call.error = exc
+            call.done.set()
+
+    def _endpoint_snapshot(self) -> list[_EndpointState]:
+        with self._endpoints_lock:
+            return list(self._endpoints.values())
+
+    def _endpoint_state(self, spec: _EndpointSpec) -> _EndpointState:
+        with self._endpoints_lock:
+            state = self._endpoints.get(spec.key)
+            if state is None:
+                state = _EndpointState(
+                    key=spec.key,
+                    label=spec.label,
+                    base_url=spec.base_url,
+                    api_style=spec.api_style,
+                )
+                self._endpoints[spec.key] = state
+            return state
+
+    def _endpoint_spec(self, function: str, options: dict[str, Any]) -> _EndpointSpec:
+        model = str(options.get("model") or self._model_for_function(function)).strip()
+        if cfg.is_deepseek_model(model):
+            base_url = str(cfg.deepseek_url() or "").rstrip("/")
+            api_style = "openai"
+            label = "deepseek"
+        else:
+            base_url = self.base_url
+            api_style = self.api_style
+            label = "local"
+        return _EndpointSpec(
+            key=f"{label}|{api_style}|{base_url}",
+            label=label,
+            base_url=base_url,
+            api_style=api_style,
+            model=model,
+        )
+
+    @property
+    def _queue(self) -> queue.PriorityQueue[_QueuedCall]:
+        """Compatibility alias for the configured auxiliary endpoint queue."""
+
+        spec = self._endpoint_spec("life_local_thinking", {})
+        return self._endpoint_state(spec).queue
 
     def _chat_now(self, messages: list[dict], options: dict[str, Any]) -> str:
         function = str(options.get("function") or "life_local_thinking")
@@ -144,38 +358,71 @@ class LocalThinking:
         max_tokens = int(options.get("max_tokens", 384) or 384)
         timeout = int(options.get("timeout", self.timeout))
         temperature = float(options.get("temperature", self.temperature))
+        spec = self._endpoint_spec(function, options)
+        request_id = str(options.get("_request_id") or "")
+        queue_wait_seconds = _elapsed_since(options.get("_queued_at"), default=0.0)
         lifecycle_debug.log(
             "life.local_thinking.start",
+            phase="request",
             model=model,
             function=function,
             max_tokens=max_tokens,
-            api_style=self.api_style,
-            base_url=self.base_url,
+            api_style=spec.api_style,
+            base_url=spec.base_url,
+            endpoint=spec.key,
+            endpoint_label=spec.label,
+            request_id=request_id,
+            queue_wait_seconds=queue_wait_seconds,
+            trace_id=_trace_id_from_options(options),
+            worker=threading.current_thread().name,
         )
-        if cfg.is_deepseek_model(model):
-            result = deepseek_api.chat(
-                messages,
+        started = time.monotonic()
+        try:
+            if cfg.is_deepseek_model(model):
+                result = deepseek_api.chat(
+                    messages,
+                    model=model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                    function=function,
+                )
+                content = str(result.get("content") or "").strip()
+            else:
+                content = self._chat_local(
+                    messages,
+                    model=model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                )
+        except BaseException as exc:
+            lifecycle_debug.log(
+                "life.local_thinking.error",
+                phase="error",
                 model=model,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=timeout,
                 function=function,
+                endpoint=spec.key,
+                endpoint_label=spec.label,
+                request_id=request_id,
+                elapsed_seconds=round(time.monotonic() - started, 3),
+                error=f"{type(exc).__name__}: {exc}",
+                trace_id=_trace_id_from_options(options),
             )
-            content = str(result.get("content") or "").strip()
-        else:
-            content = self._chat_local(
-                messages,
-                model=model,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=timeout,
-            )
+            raise
+        elapsed = time.monotonic() - started
         lifecycle_debug.log(
             "life.local_thinking.done",
+            phase="done",
             model=model,
             function=function,
             chars=len(content),
-            api_style=self.api_style,
+            api_style=spec.api_style,
+            endpoint=spec.key,
+            endpoint_label=spec.label,
+            request_id=request_id,
+            elapsed_seconds=round(elapsed, 3),
+            trace_id=_trace_id_from_options(options),
         )
         return content
 
@@ -292,3 +539,21 @@ def _coalesce_key_for_function(function: str, options: dict[str, Any]) -> str:
     if name in {"memory_experience_workspace", "memory_lifecycle"}:
         return name
     return ""
+
+
+def _trace_id_from_options(options: dict[str, Any]) -> str:
+    return str(options.get("trace_id") or options.get("_trace_id") or "").strip()
+
+
+def _wait_timeout(options: dict[str, Any]) -> float:
+    try:
+        return round(float(options.get("wait_timeout_seconds", 0.0) or 0.0), 3)
+    except Exception:
+        return 0.0
+
+
+def _elapsed_since(value: Any, *, default: float) -> float:
+    try:
+        return round(max(0.0, time.monotonic() - float(value)), 3)
+    except Exception:
+        return default

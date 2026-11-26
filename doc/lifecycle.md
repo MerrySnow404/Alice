@@ -75,12 +75,12 @@ Alice 的核心不应是“对话”，而是一个持续运行的生命循环�
 InputEventBus
   收集外部输入、自身行动、行动结果、时间心跳
       ↓
-InnerStreamLoop
-  合并事件，更新内在叙事流
+LifeRuntime
+  合并事件、压缩上下文、应用 inner_stream patch
+  根据内在叙事流、近期事件、时间感形成 action_intent；生命 tick 不输出执行计划
       ↓
-LifeLoop / ActionPolicy
-  读取内在叙事流、近期事件、可用能力和安全边界
-  选择一个 ActionBatch（可包含多个并行动作）
+工具选择层
+  把 action_intent 翻译成 action_plan；没有可执行计划时只留 notes
       ↓
 ActionRuntime
   执行 say / search / observe / memory / body / wait ...
@@ -143,7 +143,7 @@ ActionRuntime 并行启动 actions
   → action_started 事件进入队列
   → action_result / action_failed 进入 pending_events
   → 按 cycle_id / causality_id 合并 0.5-2 秒
-  → InnerStreamLoop 一次性吸收合并结果
+  → LifeRuntime 在下一 tick 一次性吸收合并结果
 ```
 
 规则：
@@ -184,11 +184,13 @@ ActionRuntime 并行启动 actions
 | 内在叙事流 | `kokoro/core/inner_stream.py` |
 | 行动批次 | `kokoro/action/model.py` |
 | 行动运行时 | `kokoro/action/runtime.py` |
-| 行动选择雏形 | `kokoro/action/autonomous_step.py`, `kokoro/action/dialogue_orchestrator.py`, `kokoro/action/agent_guard.py` |
+| 行动选择 | `kokoro/life/runtime.py`, `kokoro/action/life_runtime.py` |
+| 快速说话路径 | `kokoro/action/dialogue_orchestrator.py` |
+| 工具路由兼容层 | `kokoro/action/agent_guard.py` |
 | 行动执行 | `kokoro/action/tool_registry.py`, `kokoro/action/tool_handlers.py`, TTS/QQ/VTS/记忆模块 |
 | 经验回写 | `kokoro/core/chat_session.py`, `kokoro/core/memory_events.py` |
 
-后续重构方向是把 `dialogue_orchestrator`、`agent_guard`、`autonomous_step` 收束到同一套行动选择接口里：对话不再是中心，而是 `say` 行动的一种通道。
+LifeRuntime 已接管统一行动选择；`dialogue_orchestrator` 和 `agent_guard` 保留为低延迟或兼容路径，并继续把结果回写为事件。旧的 `InnerStreamLoop` / `AutonomousStep` 已移除。
 
 ## 保留的快速路径
 
@@ -197,7 +199,7 @@ ActionRuntime 并行启动 actions
 ```text
 用户语音事件
   ├─ 快速行动选择：是否立刻 say / backchannel / wait
-  └─ InnerStreamLoop：异步吸收为经历
+  └─ LifeRuntime：异步吸收为经历
 ```
 
 这不是回到对话中心，而是为了实时性保留一个低延迟行动通道。所有结果仍要回写事件，并最终进入内在叙事流。

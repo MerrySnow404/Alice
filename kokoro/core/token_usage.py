@@ -5,7 +5,7 @@ Usage
     from kokoro.core import token_usage
 
     # Record a call
-    token_usage.record("qwen2.5:7b", "chat", prompt_tokens=100, completion_tokens=50)
+    token_usage.record("deepseek-v4.1-flash", "chat", prompt_tokens=100, completion_tokens=50)
 
     # Record a vision call
     token_usage.record("qwen-vl-plus", "vision_describe", prompt_tokens=200, completion_tokens=30)

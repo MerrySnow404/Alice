@@ -1,0 +1,17 @@
+{
+  "life_tick": {
+    "thinking_intensity": 42,
+    "inner_stream_patch": {
+      "patches": [
+        {"op": "append", "text": "A direct action plan appeared in the tick output, but this layer only forms intent."}
+      ],
+      "reason": "fixture checks that tick-level action plans are ignored"
+    },
+    "action_plan": {
+      "reason": "this plan must not execute from the life tick",
+      "actions": [
+        {"id": "time_check", "tool": "get_current_time", "args": {}}
+      ]
+    }
+  }
+}

@@ -45,8 +45,6 @@ class SingleToolTransports:
         memory_backend,
         session,
         output_resources,
-        dialogue,
-        use_proactive,
     ) -> object:
         self.background_runtime = background_tool.start_default_runtime(
             machine=machine,
@@ -55,8 +53,6 @@ class SingleToolTransports:
             memory_backend=memory_backend,
             session=session,
             tts_engine=output_resources.tts_engine,
-            dialogue=dialogue,
-            use_proactive=use_proactive,
         )
         return self.background_runtime
 

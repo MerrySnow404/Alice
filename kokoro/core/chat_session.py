@@ -10,7 +10,6 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
 
 from kokoro.core import character
 from kokoro.core import input_events
@@ -52,8 +51,6 @@ class ChatSession:
     memory_system: object = field(default=None)  # kokoro.memory.MemorySystem
     input_registry: object = field(default=None)  # InputTypeRegistry
     event_bus: object = field(default=None)  # InputEventBus
-    inner_stream_loop: object = field(default=None)  # InnerStreamLoop
-    autonomous_step: object = field(default=None)  # AutonomousStep
     life_runtime: object = field(default=None)  # LifeRuntime
     auto_life_runtime: bool = True
     # Scene type — determines information source layout and guidance prompt
@@ -78,7 +75,7 @@ class ChatSession:
         )
         from kokoro.core.cognition import CognitionStore
         from kokoro.core.emotion import EmotionState
-        from kokoro.core.inner_stream import InnerStream, InnerStreamLoop
+        from kokoro.core.inner_stream import InnerStream
         from kokoro.core.memory_events import MemoryEventStore
         from kokoro.memory import create_memory_system
         if self.cognition is None:
@@ -115,7 +112,6 @@ class ChatSession:
         if self.event_bus is None:
             self.event_bus = input_events.InputEventBus()
         from kokoro.core import config as _cfg
-        life_primary = False
         if self.life_runtime is None and self.auto_life_runtime:
             life_section = _cfg.life_runtime_config()
             if bool(life_section.get("enabled", False)):
@@ -128,10 +124,6 @@ class ChatSession:
                     lifecycle_debug.log("chat_session.life_runtime.error", character_id=self.character_id, error=str(exc))
         if self.life_runtime is not None:
             runtime_section = getattr(self.life_runtime, "section", None)
-            if isinstance(runtime_section, dict):
-                life_primary = bool(runtime_section.get("primary", True))
-            else:
-                life_primary = bool(_cfg.life_runtime_config().get("primary", True))
             submit_life_event = getattr(self.life_runtime, "submit", None)
             if callable(submit_life_event) and not getattr(self.life_runtime, "_chat_session_event_bus_attached", False):
                 self.event_bus.subscribe(submit_life_event)
@@ -159,74 +151,6 @@ class ChatSession:
             if callable(start_life_runtime) and not getattr(self.life_runtime, "_chat_session_started", False):
                 start_life_runtime()
                 setattr(self.life_runtime, "_chat_session_started", True)
-        if self.inner_stream_loop is None and not life_primary:
-            search_section = _cfg.inner_stream_search_config()
-            output_handlers = []
-            cognition_reflector = None
-            cognition_section = _cfg.inner_cognition_config()
-            if bool(cognition_section.get("enabled", True)):
-                try:
-                    from kokoro.core.inner_cognition_reflection import InnerCognitionReflection
-                    cognition_reflector = InnerCognitionReflection(
-                        session=self,
-                        section=cognition_section,
-                    )
-                    lifecycle_debug.log("chat_session.inner_cognition_reflector.created", character_id=self.character_id)
-                except Exception as exc:
-                    logger.warning("failed to initialize inner cognition reflection: %s", exc)
-                    lifecycle_debug.log("chat_session.inner_cognition_reflector.error", character_id=self.character_id, error=str(exc))
-            memory_reflector = None
-            memory_section = _cfg.inner_memory_config()
-            if bool(memory_section.get("enabled", True)):
-                try:
-                    from kokoro.core.inner_memory_reflection import InnerMemoryReflection
-                    memory_reflector = InnerMemoryReflection(
-                        session=self,
-                        section=memory_section,
-                    )
-                    lifecycle_debug.log("chat_session.inner_memory_reflector.created", character_id=self.character_id)
-                except Exception as exc:
-                    logger.warning("failed to initialize inner memory reflection: %s", exc)
-                    lifecycle_debug.log("chat_session.inner_memory_reflector.error", character_id=self.character_id, error=str(exc))
-            try:
-                from kokoro.action.autonomous_step import AutonomousStep
-                self.autonomous_step = AutonomousStep(
-                    session=self,
-                    section=_cfg.autonomous_step_config(),
-                    search_section=search_section,
-                )
-                self.autonomous_step.attach_reflectors(
-                    memory_reflector=memory_reflector,
-                    cognition_reflector=cognition_reflector,
-                )
-                life_runtime = getattr(self, "life_runtime", None)
-                attach_action_runtime = getattr(life_runtime, "attach_action_runtime", None)
-                action_runtime = getattr(self.autonomous_step, "_runtime", None)
-                if callable(attach_action_runtime) and action_runtime is not None:
-                    attach_action_runtime(action_runtime)
-                output_handlers.append(self.autonomous_step.consider_after_inner_stream)
-                lifecycle_debug.log("chat_session.autonomous_step.created", character_id=self.character_id)
-            except Exception as exc:
-                logger.warning("failed to initialize autonomous step: %s", exc)
-                lifecycle_debug.log("chat_session.autonomous_step.error", character_id=self.character_id, error=str(exc))
-            section = _inner_stream_section()
-            self.inner_stream_loop = InnerStreamLoop(
-                stream=self.inner_stream,
-                context_provider=self._inner_stream_event_context,
-                event_delay_seconds=float(section.get("event_wakeup_delay_seconds", section.get("event_merge_seconds", 2.0)) or 2.0),
-                idle_interval_seconds=float(section.get("idle_interval_seconds", 240.0) or 240.0),
-                time_tick_interval_seconds=float(section.get("time_tick_interval_seconds", 900.0) or 900.0),
-                max_batch=int(section.get("event_max_batch", 16) or 16),
-                search_impulse=None,
-                output_handlers=output_handlers,
-            )
-            self.event_bus.subscribe(self.inner_stream_loop.submit)
-            self.inner_stream_loop.start()
-            lifecycle_debug.log(
-                "chat_session.inner_stream_loop.created",
-                character_id=self.character_id,
-                section=section,
-            )
         if self._scene is None:
             from kokoro.core import config as _cfg
             self._scene = scene_mod.resolve(_cfg.load())
@@ -272,9 +196,6 @@ class ChatSession:
         self.screen_contexts.append(content)
         if len(self.screen_contexts) > self.max_screen_contexts:
             self.screen_contexts = self.screen_contexts[-self.max_screen_contexts:]
-
-    def set_memory_counterpart(self, name: str) -> None:
-        self.memory_counterpart = str(name or "").strip()
 
     def _memory_context_for_text(self, text: str) -> str:
         query = str(text or "").strip()
@@ -553,28 +474,6 @@ class ChatSession:
         finally:
             self._summarize_in_progress = False
 
-    def _remember_life_memory_async(self, content: str, recent_context: str = "") -> None:
-        memory_system = getattr(self, "memory_system", None)
-        if memory_system is None:
-            return
-        try:
-            if hasattr(self.inner_stream, "get_text"):
-                inner_stream = self.inner_stream.get_text()
-            elif hasattr(self.inner_stream, "get_context"):
-                inner_stream = self.inner_stream.get_context()
-            else:
-                inner_stream = ""
-        except Exception:
-            inner_stream = ""
-        try:
-            memory_system.remember(
-                content,
-                inner_stream=inner_stream,
-                recent_context=recent_context or self.summary or "",
-            )
-        except Exception as exc:
-            logger.warning("life memory write failed: %s", exc)
-
     def _eval_cognition_async(self, user_text: str, assistant_text: str) -> None:
         """Periodic lightweight cognition evaluation (no summary needed)."""
         try:
@@ -590,32 +489,6 @@ class ChatSession:
             )
         except Exception as exc:
             logger.warning("periodic cognition evaluation failed: %s", exc)
-
-    def _eval_inner_stream_async(self, user_text: str, assistant_text: str) -> None:
-        try:
-            recent = _format_recent_history(
-                self.history[-10:],
-                user_name=self.user_name,
-                character_name=self.character_name,
-            )
-            try:
-                memories = self._memory_context_for_text(f"{user_text} {assistant_text}"[:500])
-            except Exception:
-                memories = ""
-            self.inner_stream.evaluate(
-                user_text=user_text,
-                assistant_text=assistant_text,
-                character_name=self.character_name,
-                user_name=self.user_name,
-                summary=self.summary or "",
-                recent_history=recent,
-                cognition_context=self.cognition.get_context() if self.cognition else "",
-                emotion_context=self.emotion.get_context() if self.emotion else "",
-                memory_context=memories or "",
-                scene_context=self.scene_guidance or "",
-            )
-        except Exception as exc:
-            logger.warning("inner stream evaluation failed: %s", exc)
 
     def record_input_event(
         self,
@@ -653,10 +526,6 @@ class ChatSession:
                         append_input_event(event)
                 except Exception as exc:
                     logger.warning("failed to append life memory event: %s", exc)
-            autonomous = getattr(self, "autonomous_step", None)
-            note_external = getattr(autonomous, "note_external_event", None)
-            if callable(note_external):
-                note_external(event)
             self.event_bus.publish(event)
             return event
         except Exception as exc:
@@ -695,10 +564,6 @@ class ChatSession:
                         append_input_event(event)
                 except Exception as exc:
                     logger.warning("failed to append life memory event: %s", exc)
-            autonomous = getattr(self, "autonomous_step", None)
-            note_external = getattr(autonomous, "note_external_event", None)
-            if callable(note_external):
-                note_external(event)
             self.event_bus.publish(event)
             return event
         except Exception as exc:
@@ -753,72 +618,6 @@ class ChatSession:
             metadata={"decision": action},
         )
 
-    def flush_inner_stream_events(self) -> None:
-        loop = getattr(self, "inner_stream_loop", None)
-        if loop is not None and hasattr(loop, "flush"):
-            loop.flush()
-
-    def _inner_stream_event_context(self) -> dict:
-        lifecycle_debug.log("chat_session.inner_stream_context.start", character_id=self.character_id)
-        recent = _format_recent_history(
-            self.history[-10:],
-            user_name=self.user_name,
-            character_name=self.character_name,
-        )
-        events = []
-        bus = getattr(self, "event_bus", None)
-        if bus is not None and hasattr(bus, "snapshot"):
-            try:
-                events = bus.snapshot(20)
-            except Exception:
-                events = []
-        event_text = input_events.format_events_for_prompt(events, max_chars=2500) if events else ""
-        try:
-            query = " ".join(
-                msg.get("content", "")
-                for msg in self.history[-4:]
-                if isinstance(msg, dict)
-            )
-            if event_text:
-                query = f"{query}\n{event_text}"
-            query = query[:1000]
-            memories = self._memory_context_for_text(query) if query else ""
-        except Exception:
-            memories = ""
-        cognition_context = ""
-        try:
-            if self.cognition:
-                cognition_context = self.cognition.get_context_for_text(event_text) if event_text else self.cognition.get_context()
-        except Exception:
-            cognition_context = self.cognition.get_context() if self.cognition else ""
-        activity_context = ""
-        autonomous = getattr(self, "autonomous_step", None)
-        activity_provider = getattr(autonomous, "activity_context", None)
-        if callable(activity_provider):
-            try:
-                activity_context = activity_provider()
-            except Exception:
-                activity_context = ""
-        result = {
-            "character_name": self.character_name,
-            "user_name": self.user_name,
-            "summary": self.summary or "",
-            "recent_history": recent,
-            "cognition_context": cognition_context,
-            "emotion_context": self.emotion.get_context() if self.emotion else "",
-            "memory_context": memories or "",
-            "scene_context": self.scene_guidance or "",
-            "activity_context": activity_context,
-        }
-        lifecycle_debug.log(
-            "chat_session.inner_stream_context.done",
-            character_id=self.character_id,
-            event_snapshot_count=len(events),
-            query=query if "query" in locals() else "",
-            context=result,
-        )
-        return result
-
     def _call_summary_llm(self, existing_summary: str, conversation: str) -> str | None:
         prompt = prompts.format_prompt(
             "conversation_summary.user_template",
@@ -869,57 +668,3 @@ def load_session(
         max_history=max_history,
         cognition_eval_interval=cognition_eval_interval,
     )
-
-
-def inject_memory_context(
-    messages: list[dict],
-    memory_context: Optional[str],
-) -> list[dict]:
-    if not memory_context:
-        return messages
-
-    result = list(messages)
-    sys_indices = [i for i, msg in enumerate(result) if msg.get("role") == "system"]
-    pos = sys_indices[-1] + 1 if sys_indices else 0
-    result.insert(pos, {"role": "system", "content": memory_context})
-    return result
-
-
-def last_user_text(messages: list[dict]) -> str:
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            return msg.get("content", "")
-    return ""
-
-
-def _format_recent_history(messages: list[dict], *, user_name: str, character_name: str) -> str:
-    lines: list[str] = []
-    for msg in messages:
-        role = msg.get("role", "")
-        if role == "user":
-            speaker = user_name
-        elif role == "assistant":
-            speaker = character_name
-        else:
-            speaker = "system"
-        content = str(msg.get("content", "") or "").strip()
-        if content:
-            lines.append(f"{speaker}：{content[:500]}")
-    return "\n".join(lines)
-
-
-def store_memory_async(memory_backend: object, user_text: str, assistant_text: str, user_id: str) -> None:
-    if not user_text or not assistant_text:
-        return
-    threading.Thread(
-        target=memory_backend.store,
-        args=(user_text, assistant_text, user_id),
-        daemon=True,
-    ).start()
-
-
-def _inner_stream_section() -> dict:
-    from kokoro.core import config as cfg
-
-    section = cfg.inner_stream_config()
-    return section if isinstance(section, dict) else {}

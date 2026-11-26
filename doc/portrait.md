@@ -102,7 +102,7 @@ portrait_overlay_host = "127.0.0.1"
 portrait_overlay_port = 17352
 portrait_decision_interval = 0.0   # 0 = 使用后端默认
 portrait_decay_seconds = 60.0
-portrait_model = "deepseek-v4-flash"
+portrait_model = "deepseek-v4.1-flash"
 ```
 
 `portrait_model` 独立配置：如果有角色使用 charglm 等非对话模型，这里必须显式指定，否则立绘选择会走到错误的模型。

@@ -91,7 +91,7 @@ class SingleSpeechRuntime:
         )
 
     def handle_stt_pool_turn(self, pool_text: str) -> None:
-        if self._life_runtime_primary():
+        if self._life_runtime_enabled():
             from kokoro.action import input_sources
 
             text = str(pool_text or "").strip()
@@ -121,7 +121,7 @@ class SingleSpeechRuntime:
         )
 
     def handle_conversation(self, text: str) -> None:
-        if self._life_runtime_primary():
+        if self._life_runtime_enabled():
             self.printer(f"\n  [trace] life_runtime_input_published text={len(str(text or '').strip())}ch")
             self._release_input_turn_to_life_runtime()
             return
@@ -153,14 +153,9 @@ class SingleSpeechRuntime:
         )
         return self.conversation
 
-    def _life_runtime_primary(self) -> bool:
+    def _life_runtime_enabled(self) -> bool:
         life_runtime = getattr(self.session, "life_runtime", None)
-        if life_runtime is None or not bool(getattr(life_runtime, "enabled", False)):
-            return False
-        section = getattr(life_runtime, "section", {})
-        if isinstance(section, dict):
-            return bool(section.get("primary", True))
-        return True
+        return bool(life_runtime is not None and getattr(life_runtime, "enabled", False))
 
     def _release_input_turn_to_life_runtime(self) -> None:
         from kokoro.core import state_machine as sm

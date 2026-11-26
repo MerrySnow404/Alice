@@ -22,8 +22,9 @@ screen_interest.analyze()
   │   └─ 包含 fg_info + "请完成两件事：描述内容 + 判断是否适合评论"
   │
   ├─ 调用视觉 API
-  │   ├─ DashScope qwen-vl-plus（推荐，云端）
-  │   └─ Ollama 多模态模型（本地备选）
+  │   ├─ OpenCode proxy deepseek（默认，复用 DeepSeek 路由 + llm_model）
+  │   ├─ DashScope qwen-vl-plus（显式选择，云端）
+  │   └─ Ollama 多模态模型（显式选择，本地）
   │
   └─ 解析 LLM JSON 返回
       ├─ score: 0-100
@@ -67,11 +68,15 @@ screen_interest.analyze()
 ## 后端配置
 
 ```toml
-vision_backend = "dashscope"     # dashscope / ollama
-vision_model = "qwen-vl-plus"    # DashScope
-vision_api_key = ""               # DashScope key
-vision_max_pixels = 921600       # 截图缩放上限
+vision_backend = "opencode"        # 默认；dashscope / ollama 可显式选择
+vision_opencode_model = ""         # 留空复用 llm_model（deepseek-v4.1-flash）
+vision_model = "qwen-vl-plus"      # 仅 dashscope / ollama 使用
+vision_api_key = ""                # 仅 DashScope 需要
+vision_max_pixels = 921600         # 截图缩放上限
 ```
+
+opencode 后端复用 `03_llm.toml` 的 `deepseek_base_url` / `deepseek_api_key`，
+已用合成图真实验证图片理解能力。详见 `doc/config.md` 的「视觉识图后端」。
 
 ## 与对话调度器的关系
 

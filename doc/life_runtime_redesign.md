@@ -474,7 +474,7 @@ debug 模式应记录：
 7. ActionBatch 升级为支持并行、顺序和依赖的工具计划。
 8. 让 LLM 输出 thinking_intensity，程序只按数值调节调用节奏。
 9. 把时间观念作为核心材料持续注入 inner_stream 和上下文压缩。
-10. 旧 InnerStreamLoop 和 AutonomousStep 逐步退为兼容层。
+10. 移除旧 InnerStreamLoop 和 AutonomousStep；LifeRuntime 成为唯一主生命周期。
 ```
 
 ## 当前落地状态
@@ -491,16 +491,17 @@ kokoro/life/
   local_thinking.py       本地/高频 LLM 调用入口
 
 kokoro/action/plan.py     LLM 输出的复杂工具计划，支持顺序、依赖、并行
-prompts/life_runtime.toml LifeRuntime 核心提示词
+prompts/life_runtime.toml 兼容提示词入口
+kokoro/prompt/templates/life/ LifeRuntime 严格模板
 config/16_life_runtime.toml LifeRuntime 配置
 ```
 
-`ChatSession` 支持在 `life_runtime.enabled = true` 且 `life_runtime.primary = true` 时让 LifeRuntime 成为主路径，此时旧 `InnerStreamLoop` / `AutonomousStep` 不启动，避免两个自主循环同时抢决策权。
+`life_runtime.enabled = true` 时，LifeRuntime 是唯一主生命周期。旧 `InnerStreamLoop` / `AutonomousStep` 及其专用配置和提示词已移除，不再存在双循环切换。
 
 调试入口：
 
 ```powershell
-python scripts\run_life_runtime_debug.py --character lerwa --ticks 3
+python cli.py --output-mode life-debug -c lerwa --ticks 3
 ```
 
 默认使用 scripted LLM，验证运行骨架本身，不依赖外部模型。输出目录位于 `test_runs/life_runtime_debug_*`，其中包括：
@@ -512,10 +513,42 @@ characters/{character}/inner_stream.txt
 characters/{character}/context/recent_digest.txt
 ```
 
+### scripted fixture 文件协议
+
+想固定每个 LLM 阶段的输出时，用 `--script-fixture` 指向一个 JSON 文件：
+
+```powershell
+python cli.py --output-mode life-debug -c lerwa --ticks 3 --offline --script-fixture test_runs/fixture.json
+```
+
+fixture 是一个 JSON object：key 是 LLM function 名，value 是单个响应或响应数组。字符串原样返回，其他 JSON 值序列化为字符串。响应按顺序消费，用完重复最后一条；fixture 里没有的 function 使用内置脚本行为。`--script-fixture` 只隐含 scripted LLM 模式；要同时关闭向量记忆、QQ 和 web search，需要加 `--offline`（如上面的命令）。
+
+```json
+{
+  "life_tick": [
+    {"thinking_intensity": 60, "action_intent": "查一下当前时间"},
+    {"thinking_intensity": 40, "notes": "already absorbed the tool result"}
+  ],
+  "life_tool_select": {"action_plan": {"actions": [{"id": "t", "tool": "get_current_time", "args": {}}]}},
+  "life_context_compact": "compact fixture"
+}
+```
+
+仓库内示例 fixture 位于 `tests/fixtures/life_debug/`；其中 `manifest.json` 列出每个场景的预期 `selection_phase`、`action_plan_status` 和 trace 事件，测试运行方只负责执行并核对输出。
+
+生命 tick 只产生 action_intent，不直接执行 action_plan；fixture 在 `life_tick` 里写 `action_plan` 也会被忽略，并记录 `life.runtime.direct_action_plan_ignored`。可审计阶段事件：
+
+- `life.runtime.action_intent.none`：本 tick 没有行动意向（`stage` 区分 `tick` / `tool_followup`）。
+- `life.runtime.action_intent.present`：出现了行动意向。
+- `life.runtime.tool_select.no_plan`：工具选择没有产出可执行计划，`reason` 为 `no_available_actions` / `llm_error` / `empty_plan`。
+- `life.runtime.action_plan.phase`：执行阶段，`phase` 为 `executed` / `rejected` / `error`。
+
+`run_summary.json` 每个 tick 记录 `action_intent`、`selection_phase`（`no_intent` / `no_plan` / `plan`）和 `action_plan_status`，并汇总 `selection_phase_counts`。
+
 真实模型调试：
 
 ```powershell
-python scripts\run_life_runtime_debug.py --character lerwa --ticks 1 --real-llm
+python cli.py --life-debug -c lerwa --duration-seconds 1200 --real-llm
 ```
 
 如果本地/远程 LLM 服务不可用，脚本仍会写出 `run_summary.json` 和 trace，记录错误原因。当前环境下真实 LLM 短跑失败为 `HTTPError: HTTP Error 404: Not Found`，说明模型/API 路由仍需单独配置或启动本地服务。

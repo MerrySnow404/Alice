@@ -112,7 +112,7 @@ def chat(
         if not re.search(r"/v\d+$", base_url):
             base_url += "/v1"
         url = f"{base_url}/chat/completions"
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "User-Agent": "Alice/1.0"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         payload = _build_deepseek_payload(
@@ -188,7 +188,7 @@ def chat_stream(
         if not re.search(r"/v\d+$", base_url):
             base_url += "/v1"
         url = f"{base_url}/chat/completions"
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "User-Agent": "Alice/1.0"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         payload = _build_deepseek_payload(

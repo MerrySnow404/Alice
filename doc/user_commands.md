@@ -70,7 +70,7 @@
 say("我看一下")
 observe_screen(async)
 observe_screen result → InputEventBus
-InnerStreamLoop 吸收结果
+LifeRuntime 吸收结果
 行动层再决定是否继续 say
 ```
 
