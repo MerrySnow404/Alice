@@ -26,12 +26,18 @@ def create_memory_system(
     root: Path | str | None = None,
     vector_backend: object | None = None,
     llm_call=None,
+    maintenance_min_pending_events: int = 8,
+    maintenance_max_wait_seconds: float = 120.0,
+    maintenance_max_batches: int = 3,
 ) -> MemorySystem:
     return MemorySystem(
         character_id=character_id,
         root=Path(root) if root is not None else None,
         vector_backend=vector_backend,
         llm_call=llm_call,
+        maintenance_min_pending_events=maintenance_min_pending_events,
+        maintenance_max_wait_seconds=maintenance_max_wait_seconds,
+        maintenance_max_batches=maintenance_max_batches,
     )
 
 

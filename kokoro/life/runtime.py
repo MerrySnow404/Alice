@@ -50,6 +50,8 @@ class LifeTickResult:
     action_plan: dict[str, Any] | None = None
     action_plan_status: str = ""
     action_plan_error: str = ""
+    yielded: bool = False
+    yield_stage: str = ""
 
 
 class LifeRuntime:
@@ -90,16 +92,6 @@ class LifeRuntime:
                 experience.batch_size = max(1, int(self.section.get("memory_experience_batch_size") or 1))
             if "memory_experience_max_chars" in self.section:
                 experience.max_chars = max(1000, int(self.section.get("memory_experience_max_chars") or 1000))
-            if "memory_experience_catch_up_max_age_seconds" in self.section:
-                experience.catch_up_max_age_seconds = max(
-                    0.0,
-                    float(self.section.get("memory_experience_catch_up_max_age_seconds") or 0.0),
-                )
-            if "memory_experience_catch_up_tail_events" in self.section:
-                experience.catch_up_tail_events = max(
-                    1,
-                    int(self.section.get("memory_experience_catch_up_tail_events") or 1),
-                )
         self.prompt_manager = PromptManager()
         self.tool_registry = tool_spec.ActionToolRegistry()
         action_tools.register_all(self.tool_registry)
@@ -113,6 +105,14 @@ class LifeRuntime:
             llm_call=self.llm.chat,
             max_chars=int(self.section.get("context_max_chars", 8000) or 8000),
             prompt_manager=self.prompt_manager,
+            compact_min_chars=max(0, int(self.section.get("context_compact_min_chars", 0) or 0)),
+            compact_min_events=max(0, int(self.section.get("context_compact_min_events", 0) or 0)),
+            compact_max_wait_seconds=max(
+                0.0,
+                float(self.section.get("context_compact_max_wait_seconds", 0.0) or 0.0),
+            ),
+            compact_realtime_max_chars=int(self.section.get("context_compact_realtime_max_chars", 1200) or 1200),
+            compact_retry_seconds=max(0.0, float(self.section.get("context_compact_retry_seconds", 0.0) or 0.0)),
         )
         self._last_processed_sequence = 0
         self._inner_stream_version = 0
@@ -123,6 +123,7 @@ class LifeRuntime:
         self._last_prompt_trace_dir: str | None = None
         self._last_memory_core_at = 0.0
         self._tick_trace_id = ""
+        self._yielded_intent_note = ""
         lifecycle_debug.log(
             "life.runtime.init",
             character_id=getattr(session, "character_id", ""),
@@ -154,9 +155,10 @@ class LifeRuntime:
         start_lifecycle = getattr(memory_system, "start_lifecycle_worker", None)
         if callable(start_lifecycle) and not bool(getattr(memory_system, "inline_maintenance_enabled", True)):
             memory_section = dict(self.section.get("memory_lifecycle", {}) or {})
+            default_batches = int(self.section.get("memory_maintenance_max_batches", 1) or 1)
             start_lifecycle(
                 interval_seconds=float(memory_section.get("interval_seconds", 300.0) or 300.0),
-                max_batches_per_wake=int(memory_section.get("max_batches_per_wake", 1) or 1),
+                max_batches_per_wake=int(memory_section.get("max_batches_per_wake", default_batches) or 1),
             )
         lifecycle_debug.log("life.runtime.start", interval=self._loop_interval)
 
@@ -207,17 +209,21 @@ class LifeRuntime:
     def tick_once(self, *, force: bool = False) -> LifeTickResult:
         batch = self.pool.batch_since(
             self._last_processed_sequence,
-            max_items=int(self.section.get("batch_max_events", 32) or 32),
+            max_items=self._batch_window(),
         )
         if not batch and not force:
             return LifeTickResult(processed_events=0)
-        if batch:
-            self._last_processed_sequence = max(item.sequence for item in batch)
+        foreground_interaction = _is_foreground_interaction_batch(batch)
+        background_tick = not foreground_interaction
+        if background_tick and self._foreground_waiting():
+            return self._yield_to_foreground(stage="pre_compact", result=LifeTickResult(processed_events=0))
         idle_thinking = force and not batch
         inner_stream = _inner_stream_text(self.session)
-        time_context = self.time.render(pending_lines=self.pool.timing_lines(batch))
+        pending_lines = self.pool.timing_lines(batch)
+        if self._yielded_intent_note:
+            pending_lines.append(self._yielded_intent_note)
+        time_context = self.time.render(pending_lines=pending_lines)
         event_text = self.pool.format_batch(batch, max_chars=int(self.section.get("batch_max_chars", 4000) or 4000))
-        foreground_interaction = _is_foreground_interaction_batch(batch)
         qq_private_observations = _qq_private_observations(batch)
         for observation in qq_private_observations:
             lifecycle_debug.log("life.runtime.qq_private_observed", **observation)
@@ -246,13 +252,19 @@ class LifeRuntime:
                 )
         if foreground_interaction:
             digest = self.compactor.recent_digest()
+            compaction_outcome = None
             lifecycle_debug.log(
                 "life.context.compact_deferred",
                 reason="foreground_interaction",
                 processed_events=len(batch),
             )
         else:
-            digest = self.compactor.compact_once(time_context=time_context, inner_stream=inner_stream)
+            compaction_outcome = self.compactor.maybe_compact_once(
+                time_context=time_context,
+                inner_stream=inner_stream,
+                covered_text=event_text,
+            )
+            digest = compaction_outcome.digest
         if (
             qq_private_observations
             and not foreground_interaction
@@ -271,6 +283,21 @@ class LifeRuntime:
                 memory_policy="debug",
                 metadata={"phase": "before_think"},
             )
+        if background_tick and self._foreground_waiting():
+            # Compaction may have committed the batch into the digest, but a
+            # deferred/failed compaction kept it only in the live timeline.
+            # In that case the batch was never thought about, so leave it
+            # unprocessed and let the foreground tick carry it along.
+            deferred_batch = bool(batch) and compaction_outcome is not None and compaction_outcome.deferred
+            if batch and not deferred_batch:
+                self._last_processed_sequence = max(item.sequence for item in batch)
+            return self._yield_to_foreground(
+                stage="post_compact",
+                result=LifeTickResult(processed_events=0 if deferred_batch else len(batch)),
+            )
+        if batch:
+            self._last_processed_sequence = max(item.sequence for item in batch)
+        self._yielded_intent_note = ""
         thought = self._think(
             inner_stream=inner_stream,
             time_context=time_context,
@@ -284,6 +311,19 @@ class LifeRuntime:
         patch_applied = self._apply_patch_from_data(data, inner_stream=inner_stream)
         self._record_pending_threads_from_data(data)
         action_intent = _extract_action_intent_from_data(data)
+        intensity = _extract_intensity_from_data(data)
+        if background_tick and self._foreground_waiting():
+            return self._yield_to_foreground(
+                stage="pre_tool_select",
+                result=LifeTickResult(
+                    processed_events=len(batch),
+                    thought=thought,
+                    patch_applied=patch_applied,
+                    thinking_intensity=intensity,
+                    action_intent=action_intent,
+                    selection_phase="deferred" if action_intent else "no_intent",
+                ),
+            )
         if qq_private_observations and not action_intent:
             lifecycle_debug.log(
                 "life.runtime.qq_private.no_action_intent",
@@ -315,7 +355,20 @@ class LifeRuntime:
                 memory_policy="debug",
                 metadata={"trace_dir": self._last_prompt_trace_dir or ""},
             )
-        intensity = _extract_intensity_from_data(data)
+        if action_plan and background_tick and self._foreground_waiting():
+            return self._yield_to_foreground(
+                stage="pre_execute",
+                result=LifeTickResult(
+                    processed_events=len(batch),
+                    thought=thought,
+                    patch_applied=patch_applied,
+                    thinking_intensity=intensity,
+                    action_intent=action_intent,
+                    selection_phase=selection_phase,
+                    action_plan=action_plan,
+                    action_plan_status="deferred",
+                ),
+            )
         action_plan_status = ""
         action_plan_error = ""
         action_results: dict[str, str] = {}
@@ -342,7 +395,26 @@ class LifeRuntime:
             followup = self._continue_after_action_results(
                 initial_plan=action_plan or {},
                 initial_results=action_results,
+                yield_to_foreground=background_tick,
             )
+            if followup.get("yielded_stage"):
+                followup_intensity = followup.get("thinking_intensity")
+                return self._yield_to_foreground(
+                    stage=str(followup["yielded_stage"]),
+                    result=LifeTickResult(
+                        processed_events=len(batch),
+                        thought=str(followup.get("thought") or thought),
+                        patch_applied=bool(followup.get("patch_applied") or patch_applied),
+                        thinking_intensity=followup_intensity if followup_intensity is not None else intensity,
+                        action_intent=action_intent,
+                        selection_phase=str(followup.get("selection_phase") or selection_phase),
+                        action_plan=followup.get("action_plan") or action_plan,
+                        action_plan_status=str(followup.get("action_plan_status") or action_plan_status),
+                        action_plan_error=str(followup.get("action_plan_error") or action_plan_error),
+                    ),
+                    action_results=followup.get("action_results") or action_results,
+                    executed_plans=followup.get("executed_plans") or [],
+                )
             if followup.get("patch_applied"):
                 patch_applied = True
             if followup.get("thinking_intensity") is not None:
@@ -394,6 +466,85 @@ class LifeRuntime:
 
     def _has_unprocessed_events(self) -> bool:
         return bool(self.pool.batch_since(self._last_processed_sequence, max_items=1))
+
+    def _foreground_waiting(self) -> bool:
+        """True when a foreground input is still unhandled behind the running tick.
+
+        The check looks at the same window the next tick would batch, so a
+        tick that gives way can never leave an input permanently outside it.
+        """
+        pending = self.pool.batch_since(self._last_processed_sequence, max_items=self._batch_window())
+        return _is_foreground_interaction_batch(pending)
+
+    def _batch_window(self) -> int:
+        return int(self.section.get("batch_max_events", 32) or 32)
+
+    def _yield_to_foreground(
+        self,
+        *,
+        stage: str,
+        result: LifeTickResult,
+        action_results: dict[str, str] | None = None,
+        executed_plans: list[tuple[dict[str, Any], dict[str, str]]] | None = None,
+    ) -> LifeTickResult:
+        """Hand the turn to a waiting foreground input at a safe stage boundary.
+
+        The check only runs between stages, never inside a model call, so a
+        thought already in flight is left to finish instead of being cancelled.
+        Work already carried out stays where it is: the inner stream patch,
+        pending threads and tool results are kept. A selected plan that has not
+        run yet is dropped rather than executed late or replayed by a later
+        tick, and an expression that already left the runtime is recorded so
+        the next tick cannot repeat it or inherit this conversation's trace.
+        """
+        if result.action_plan_status != "executed" and (result.action_intent or result.action_plan):
+            self._yielded_intent_note = _yield_intent_note(result.action_intent)
+        executed: list[tuple[dict[str, Any], dict[str, str]]] = []
+        if result.action_plan_status == "executed" and result.action_plan:
+            executed.append((result.action_plan, action_results or {}))
+        executed.extend(executed_plans or [])
+        recorded_plans: set[str] = set()
+        for plan, results in executed:
+            if not isinstance(plan, dict) or not _plan_has_self_expression(plan):
+                continue
+            plan_key = _canonical_plan_key(plan)
+            if plan_key in recorded_plans:
+                continue
+            recorded_plans.add(plan_key)
+            if _action_results_indicate_blocked_expression(results):
+                continue
+            self._record_recent_self_expression(plan, action_intent=result.action_intent)
+            self._close_recent_qq_context(reason=f"yielded_to_foreground:{stage}", plan=plan)
+        result.yielded = True
+        result.yield_stage = stage
+        lifecycle_debug.log(
+            "life.runtime.tick_yielded_to_foreground",
+            stage=stage,
+            processed_events=result.processed_events,
+            has_action_intent=bool(result.action_intent),
+            has_action_plan=bool(result.action_plan),
+            action_plan_status=result.action_plan_status,
+            pending_events=len(self.pool.batch_since(self._last_processed_sequence)),
+        )
+        self._append_memory_event(
+            source="life_runtime",
+            event_type="tick_yielded_to_foreground",
+            content=json.dumps(
+                {
+                    "stage": stage,
+                    "processed_events": result.processed_events,
+                    "action_intent": result.action_intent,
+                    "action_plan_status": result.action_plan_status,
+                    "action_plan": result.action_plan,
+                },
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            ),
+            memory_policy="debug",
+            metadata={"stage": stage, "trace_dir": self._last_prompt_trace_dir or ""},
+        )
+        return result
 
     def _record_and_parse_thought(self, thought: str, *, processed_events: int) -> tuple[str, dict[str, Any] | None]:
         data = _extract_json(thought)
@@ -471,12 +622,13 @@ class LifeRuntime:
         *,
         initial_plan: dict[str, Any],
         initial_results: dict[str, str],
+        yield_to_foreground: bool = False,
     ) -> dict[str, Any]:
         max_rounds = max(0, int(self.section.get("tool_followup_rounds", 1) or 0))
         if max_rounds <= 0:
             return {}
 
-        state: dict[str, Any] = {}
+        state: dict[str, Any] = {"executed_plans": [(initial_plan, initial_results)]}
         current_plan = initial_plan
         current_results = initial_results
         seen_plans = {_canonical_plan_key(initial_plan)}
@@ -486,6 +638,14 @@ class LifeRuntime:
                 results=current_results,
                 round_index=round_index,
             )
+            if yield_to_foreground and self._foreground_waiting():
+                lifecycle_debug.log(
+                    "life.runtime.tool_followup.yield_to_foreground",
+                    round=round_index + 1,
+                    results_chars=len(result_context or ""),
+                )
+                state["yielded_stage"] = "tool_followup"
+                break
             inner_stream = _inner_stream_text(self.session)
             time_context = self.time.render(
                 pending_lines=[
@@ -560,7 +720,9 @@ class LifeRuntime:
                 memory_policy="debug",
                 metadata={"trace_dir": self._last_prompt_trace_dir or ""},
             )
-            state.update({"action_plan_status": status, "action_plan_error": error})
+            state.update({"action_plan_status": status, "action_plan_error": error, "action_results": results})
+            if status == "executed" and results:
+                state.setdefault("executed_plans", []).append((action_plan, results))
             if status != "executed" or not results:
                 break
             current_plan = action_plan
@@ -1659,6 +1821,17 @@ def _is_foreground_interaction_batch(batch: list[Any]) -> bool:
         if event_type == "text" and priority in {"high", "urgent"}:
             return True
     return False
+
+
+def _yield_intent_note(action_intent: str) -> str:
+    intent = _clip_one_line(action_intent, 240)
+    if not intent:
+        return ""
+    return (
+        "A background thought had already formed an intention, but a closer input arrived before it acted: "
+        f"{intent} Nothing was sent. Keep the unfinished intention in view and let it take its own shape "
+        "instead of repeating it."
+    )
 
 
 def _digest_may_have_lost_qq_private(digest: str, observations: list[dict[str, Any]]) -> bool:

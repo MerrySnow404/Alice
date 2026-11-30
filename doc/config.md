@@ -218,19 +218,36 @@ timeout = 45.0
 enabled = true
 pool_max_events = 512
 context_max_chars = 8000
+context_compact_min_chars = 600
+context_compact_min_events = 4
+context_compact_max_wait_seconds = 45.0
+context_compact_realtime_max_chars = 1200
+context_compact_retry_seconds = 20.0
 tick_max_tokens = 640
 idle_tick_seconds = 2.0
+memory_maintenance_min_pending_events = 8
+memory_maintenance_max_wait_seconds = 120.0
+memory_maintenance_max_batches = 3
 tool_timeout = 45.0
 
 [life_runtime.local_thinking]
 enabled = true
 primary_model = "deepseek-v4.1-flash"
 auxiliary_model = "deepseek-v4.1-flash"
+maintenance_concurrency = 1
+auxiliary_base_url = ""      # 留空复用 base_url
+auxiliary_api_style = ""     # 留空复用 api_style
+auxiliary_api_key = ""
 ```
 
 `life_runtime` 现在是唯一主生命周期入口。完整字段和调试默认值见 `config/16_life_runtime.toml`。
+`context_compact_*` 控制小批次上下文压缩：未压缩的 live timeline 达到字符或事件阈值，或者最早未压缩材料已经等待到最长等待时间，才会调用一次压缩；低于阈值时只在这次 tick 的 digest 末尾附上有界的 `[uncompressed live tail]`，不写盘、不消耗材料。0 表示关闭对应触发条件，三个都为 0 时保持每 tick 压缩的行为。超过 `context_max_chars` 的积压按最旧优先分块压缩，剩余材料和并发追加都保留在 live timeline。`context_compact_retry_seconds` 控制压缩失败后的重试间隔。
 
 `auxiliary_model` 留空时跟随实际 `primary_model`，不会再回退到 STT 精炼模型或本地 7B 模型。
+
+`LocalThinking` 按实际上游 endpoint 分两条通道：`foreground` 走 life tick、tool select 和工具 prepare/after，固定只有一个 worker，调用在通道内仍按优先级排序；`maintenance` 走上下文压缩和记忆沉淀，worker 数由 `maintenance_concurrency` 限制（默认 1）。主辅模型即使都指向同一个 OpenCode/DeepSeek 端点，慢的后台调用也只占用维护 worker，不会把前台 worker 占死；同一端点的总并发因此是 `1 + maintenance_concurrency`。`auxiliary_base_url` 等只对非 DeepSeek 的辅助模型生效，用来给维护通道单独指定一个 OpenAI/Ollama 兼容端点；DeepSeek 前缀的模型始终走 DeepSeek 路由。`life_tool_select` 属于前台关键路径：固定用 `primary_model`、走 foreground 通道、优先级 1，不会被维护通道的压缩或记忆调用挡住。`auxiliary_base_url` 指向独立端点且 `auxiliary_api_key` 留空时，维护请求不会收到 Authorization，不会把主端点 key 转发过去；如果 `auxiliary_base_url` 与 `base_url` 相同，则仍复用主 key。
+
+`memory_maintenance_*` 控制周期记忆维护：待处理经验事件达到 `memory_maintenance_min_pending_events`，或最早事件等待到 `memory_maintenance_max_wait_seconds`，或 lifecycle 还有未应用的工作时才会运行；一次最多推进 `memory_maintenance_max_batches` 个经验批次。强制维护仍可通过 `force=True` 绕过累积和等待门槛。
 
 ### 回声消除 (AEC)
 

@@ -56,6 +56,17 @@ class MemoryLifecycleWorker:
         with self._run_lock:
             return self._run_once()
 
+    def has_pending_work(self) -> bool:
+        """Cheap check used by maintenance scheduling before an LLM call."""
+        if self.pending_path.exists():
+            return True
+        workspace_text = self._workspace_text()
+        workspace_hash = _hash_text(workspace_text)
+        if not workspace_hash:
+            return False
+        cursor = self._read_cursor()
+        return workspace_hash != str(cursor.get("workspace_hash") or "")
+
     def _run_once(self) -> MemoryLifecycleDecision:
         workspace_text = self._workspace_text()
         workspace_hash = _hash_text(workspace_text)

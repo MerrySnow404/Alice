@@ -42,33 +42,34 @@ def _wait_until(predicate, timeout: float = 2.0) -> None:
 
 
 class LocalThinkingEndpointSchedulingTests(unittest.TestCase):
-    def test_same_endpoint_keeps_priority_order(self) -> None:
+    def test_same_lane_keeps_priority_order(self) -> None:
         thinker = _local_thinker()
         executed: list[str] = []
         thinker._chat_now = lambda messages, options: executed.append(options["function"]) or "ok"
         results: dict[str, str] = {}
+        lane = thinker._lane_state_for("life_tick")
 
         with mock.patch.object(thinker, "_ensure_worker", lambda: None):
             low = threading.Thread(
-                target=lambda: results.update(memory=thinker.chat([], {"function": "memory_lifecycle"})),
+                target=lambda: results.update(digest=thinker.chat([], {"function": "search_web_after_digest"})),
                 daemon=True,
             )
             low.start()
-            _wait_until(lambda: thinker._queue.qsize() >= 1)
+            _wait_until(lambda: lane.queue.qsize() >= 1)
             high = threading.Thread(
                 target=lambda: results.update(life=thinker.chat([], {"function": "life_tick"})),
                 daemon=True,
             )
             high.start()
-            _wait_until(lambda: thinker._queue.qsize() >= 2)
+            _wait_until(lambda: lane.queue.qsize() >= 2)
         thinker._ensure_worker()
         low.join(timeout=2.0)
         high.join(timeout=2.0)
 
         self.assertFalse(low.is_alive())
         self.assertFalse(high.is_alive())
-        self.assertEqual(executed, ["life_tick", "memory_lifecycle"])
-        self.assertEqual(results, {"memory": "ok", "life": "ok"})
+        self.assertEqual(executed, ["life_tick", "search_web_after_digest"])
+        self.assertEqual(results, {"digest": "ok", "life": "ok"})
 
     def test_cross_endpoint_request_does_not_block_other_endpoint(self) -> None:
         thinker = _local_thinker(primary_model="deepseek-v4.1-flash")
@@ -133,8 +134,7 @@ class LocalThinkingEndpointSchedulingTests(unittest.TestCase):
 
     def test_worker_exit_fails_pending_callers_instead_of_hanging(self) -> None:
         thinker = _local_thinker()
-        spec = thinker._endpoint_spec("life_context_compact", {})
-        state = thinker._endpoint_state(spec)
+        lane = thinker._lane_state_for("life_context_compact")
         results: dict[str, BaseException | str] = {}
 
         with mock.patch.object(thinker, "_ensure_worker", lambda: None):
@@ -147,18 +147,18 @@ class LocalThinkingEndpointSchedulingTests(unittest.TestCase):
                 daemon=True,
             )
             first.start()
-            _wait_until(lambda: state.queue.qsize() >= 1)
+            _wait_until(lambda: lane.queue.qsize() >= 1)
             second.start()
-            _wait_until(lambda: state.queue.qsize() >= 2)
+            _wait_until(lambda: lane.queue.qsize() >= 2)
 
-        original_get = state.queue.get
+        original_get = lane.queue.get
 
         def broken_get(block: bool = True, timeout=None):
             if block:
                 raise RuntimeError("simulated worker crash")
             return original_get(block=block, timeout=timeout)
 
-        with mock.patch.object(state.queue, "get", side_effect=broken_get):
+        with mock.patch.object(lane.queue, "get", side_effect=broken_get):
             thinker._ensure_worker()
             first.join(timeout=2.0)
             second.join(timeout=2.0)
@@ -175,7 +175,7 @@ class LocalThinkingEndpointSchedulingTests(unittest.TestCase):
     def test_queue_and_request_events_carry_phase_and_endpoint(self) -> None:
         thinker = _local_thinker()
 
-        def fake_post(url, payload, *, timeout):
+        def fake_post(url, payload, *, timeout, api_key=None):
             return {"choices": [{"message": {"content": "ok"}}]}
 
         thinker._post_json = fake_post
@@ -214,10 +214,239 @@ class LocalThinkingEndpointSchedulingTests(unittest.TestCase):
             }[next(name for name, item in relevant if item is fields)])
             self.assertTrue(fields["request_id"])
             self.assertIn("local|", fields["endpoint"])
+            self.assertEqual(fields["lane"], "maintenance")
         start_fields = relevant[1][1]
         done_fields = relevant[2][1]
         self.assertEqual(start_fields["request_id"], done_fields["request_id"])
         self.assertGreaterEqual(done_fields["elapsed_seconds"], 0.0)
+
+
+class LocalThinkingLaneTests(unittest.TestCase):
+    def test_same_endpoint_slow_maintenance_does_not_block_foreground(self) -> None:
+        thinker = _local_thinker()
+        maintenance_started = threading.Event()
+        release_maintenance = threading.Event()
+
+        def fake_chat_now(messages, options):
+            if options["function"] == "memory_lifecycle":
+                maintenance_started.set()
+                self.assertTrue(release_maintenance.wait(timeout=5.0))
+                return "memory"
+            return "fast"
+
+        thinker._chat_now = fake_chat_now
+        maintenance_results: dict[str, str] = {}
+        maintenance = threading.Thread(
+            target=lambda: maintenance_results.update(
+                memory=thinker.chat([], {"function": "memory_lifecycle"})
+            ),
+            daemon=True,
+        )
+        maintenance.start()
+        self.assertTrue(maintenance_started.wait(timeout=2.0))
+
+        foreground_results: dict[str, str] = {}
+
+        def foreground_call(name: str, options: dict) -> None:
+            foreground_results[name] = thinker.chat([], options)
+
+        tick = threading.Thread(target=foreground_call, args=("life", {"function": "life_tick"}), daemon=True)
+        tool_select = threading.Thread(
+            target=foreground_call,
+            args=("tool_select", {"function": "life_tool_select", "priority": 1}),
+            daemon=True,
+        )
+        tick.start()
+        tool_select.start()
+        tick.join(timeout=2.0)
+        tool_select.join(timeout=2.0)
+
+        self.assertFalse(tick.is_alive(), "life tick waited behind a slow maintenance call on the same endpoint")
+        self.assertFalse(
+            tool_select.is_alive(), "tool select waited behind a slow maintenance call on the same endpoint"
+        )
+        self.assertEqual(foreground_results, {"life": "fast", "tool_select": "fast"})
+        self.assertEqual(len(thinker._endpoints), 1)
+        endpoint = next(iter(thinker._endpoints.values()))
+        self.assertEqual({lane.name for lane in endpoint.lane_snapshot()}, {"foreground", "maintenance"})
+
+        release_maintenance.set()
+        maintenance.join(timeout=2.0)
+        self.assertFalse(maintenance.is_alive())
+        self.assertEqual(maintenance_results, {"memory": "memory"})
+
+    def test_tool_select_uses_foreground_lane_and_primary_model(self) -> None:
+        thinker = _local_thinker(primary_model="primary-model", auxiliary_model="aux-model")
+        spec = thinker._endpoint_spec("life_tool_select", {})
+        self.assertEqual(spec.lane, "foreground")
+        self.assertEqual(spec.model, "primary-model")
+        self.assertEqual(thinker._lane_max_workers("foreground"), 1)
+        maintenance_spec = thinker._endpoint_spec("memory_lifecycle", {})
+        self.assertEqual(maintenance_spec.lane, "maintenance")
+        self.assertEqual(maintenance_spec.model, "aux-model")
+        self.assertLess(
+            local_thinking_mod._priority_for_function("life_tool_select", {}),
+            local_thinking_mod._priority_for_function("life_context_compact", {}),
+        )
+        self.assertLess(
+            local_thinking_mod._priority_for_function("life_tool_select", {}),
+            local_thinking_mod._priority_for_function("memory_lifecycle", {}),
+        )
+
+    def test_maintenance_lane_is_bounded_and_serialized_by_default(self) -> None:
+        thinker = _local_thinker()
+        self.assertEqual(thinker._lane_max_workers("maintenance"), 1)
+        self.assertEqual(thinker._lane_max_workers("foreground"), 1)
+
+        intervals: list[tuple[float, float]] = []
+        intervals_lock = threading.Lock()
+
+        def fake_chat_now(messages, options):
+            started = time.monotonic()
+            time.sleep(0.08)
+            with intervals_lock:
+                intervals.append((started, time.monotonic()))
+            return "ok"
+
+        thinker._chat_now = fake_chat_now
+        threads = [
+            threading.Thread(
+                target=lambda: thinker.chat(
+                    [], {"function": "memory_experience_workspace", "no_coalesce": True}
+                ),
+                daemon=True,
+            )
+            for _ in range(3)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5.0)
+
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(len(intervals), 3)
+        ordered = sorted(intervals)
+        for previous, following in zip(ordered, ordered[1:]):
+            self.assertLessEqual(previous[1], following[0], "maintenance calls overlapped on one lane")
+        self.assertEqual(
+            _local_thinker(maintenance_concurrency=2)._lane_max_workers("maintenance"),
+            2,
+        )
+
+    def test_nested_call_from_worker_runs_inline_instead_of_deadlocking(self) -> None:
+        thinker = _local_thinker()
+        depth = 0
+
+        def fake_chat_now(messages, options):
+            nonlocal depth
+            depth += 1
+            if depth == 1:
+                return f"outer:{thinker.chat([], {'function': 'life_context_compact'})}"
+            return "inner"
+
+        thinker._chat_now = fake_chat_now
+        results: dict[str, str] = {}
+        caller = threading.Thread(
+            target=lambda: results.update(value=thinker.chat([], {"function": "life_context_compact"})),
+            daemon=True,
+        )
+        caller.start()
+        caller.join(timeout=3.0)
+
+        self.assertFalse(caller.is_alive(), "nested LocalThinking call deadlocked its own worker")
+        self.assertEqual(results, {"value": "outer:inner"})
+
+    def test_wait_timeout_expires_queued_call(self) -> None:
+        thinker = _local_thinker()
+        maintenance_started = threading.Event()
+        release_maintenance = threading.Event()
+
+        def fake_chat_now(messages, options):
+            maintenance_started.set()
+            self.assertTrue(release_maintenance.wait(timeout=5.0))
+            return "slow"
+
+        thinker._chat_now = fake_chat_now
+        occupied = threading.Thread(
+            target=lambda: thinker.chat([], {"function": "memory_lifecycle"}),
+            daemon=True,
+        )
+        occupied.start()
+        self.assertTrue(maintenance_started.wait(timeout=2.0))
+
+        started_at = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            thinker.chat(
+                [],
+                {
+                    "function": "life_context_compact",
+                    "wait_timeout_seconds": 0.2,
+                    "no_coalesce": True,
+                },
+            )
+        self.assertLess(time.monotonic() - started_at, 2.0)
+
+        thinker._chat_now = lambda messages, options: "fast"
+        self.assertEqual(thinker.chat([], {"function": "life_tick"}), "fast")
+
+        release_maintenance.set()
+        occupied.join(timeout=2.0)
+        self.assertFalse(occupied.is_alive())
+
+    def test_auxiliary_endpoint_is_used_for_maintenance_when_configured(self) -> None:
+        thinker = _local_thinker(
+            auxiliary_model="aux-model",
+            auxiliary_base_url="http://127.0.0.1:14516/v1",
+            auxiliary_api_style="openai",
+        )
+
+        maintenance_spec = thinker._endpoint_spec("memory_lifecycle", {})
+        self.assertEqual(maintenance_spec.label, "auxiliary")
+        self.assertEqual(maintenance_spec.base_url, "http://127.0.0.1:14516/v1")
+        self.assertEqual(maintenance_spec.api_style, "openai")
+        self.assertEqual(thinker._endpoint_spec("life_tick", {}).label, "local")
+        self.assertEqual(thinker._endpoint_spec("life_tool_select", {}).label, "local")
+
+    def test_empty_auxiliary_key_does_not_forward_primary_key(self) -> None:
+        thinker = _local_thinker(
+            api_key="primary-secret",
+            auxiliary_model="aux-model",
+            auxiliary_base_url="http://127.0.0.1:14516/v1",
+            auxiliary_api_style="openai",
+        )
+        maintenance_spec = thinker._endpoint_spec("memory_lifecycle", {})
+        self.assertEqual(maintenance_spec.api_key, "")
+        self.assertEqual(thinker._endpoint_spec("life_tick", {}).api_key, "primary-secret")
+
+        response = mock.MagicMock()
+        response.read.return_value = b"{}"
+        response.__enter__.return_value = response
+        captured_headers: dict[str, str] = {}
+
+        def fake_urlopen(request, timeout=None):
+            captured_headers.update(dict(request.headers.items()))
+            return response
+
+        with mock.patch.object(local_thinking_mod.urllib.request, "urlopen", fake_urlopen):
+            thinker._post_json(
+                "http://127.0.0.1:14516/v1/chat/completions",
+                {},
+                timeout=1,
+                api_key=maintenance_spec.api_key,
+            )
+
+        self.assertFalse(
+            any(name.lower() == "authorization" for name in captured_headers),
+            "primary API key was forwarded to the auxiliary endpoint",
+        )
+
+        same_endpoint = _local_thinker(
+            api_key="primary-secret",
+            auxiliary_model="aux-model",
+            auxiliary_base_url="http://127.0.0.1:14515",
+            auxiliary_api_style="openai",
+        )
+        self.assertEqual(same_endpoint._endpoint_spec("memory_lifecycle", {}).api_key, "primary-secret")
 
 
 class LocalThinkingModelDefaultsTests(unittest.TestCase):

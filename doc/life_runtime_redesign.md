@@ -488,7 +488,7 @@ kokoro/life/
   time_awareness.py       时间观念文本材料
   context_compactor.py    本地/高频 LLM 上下文压缩
   stream_patch.py         inner_stream patch-first 机械应用
-  local_thinking.py       本地/高频 LLM 调用入口
+  local_thinking.py       本地/高频 LLM 调用入口，前台/维护通道按 endpoint 隔离
 
 kokoro/action/plan.py     LLM 输出的复杂工具计划，支持顺序、依赖、并行
 prompts/life_runtime.toml 兼容提示词入口

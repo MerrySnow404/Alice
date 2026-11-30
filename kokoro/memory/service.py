@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from pathlib import Path
 
 from kokoro.memory.consolidator import MemoryConsolidator
@@ -31,10 +30,16 @@ class MemorySystem:
         root: Path | None = None,
         vector_backend: object | None = None,
         llm_call=None,
+        maintenance_min_pending_events: int = 8,
+        maintenance_max_wait_seconds: float = 120.0,
+        maintenance_max_batches: int = 3,
     ) -> None:
         self.character_id = character_id
         self.root = Path(root or _ROOT)
         self.vector_backend = vector_backend
+        self.maintenance_min_pending_events = max(1, int(maintenance_min_pending_events or 1))
+        self.maintenance_max_wait_seconds = max(0.0, float(maintenance_max_wait_seconds or 0.0))
+        self.maintenance_max_batches = max(1, int(maintenance_max_batches or 1))
         self.event_log = MemoryEventLog(character_id=character_id, root=self.root)
         self.store = MemoryStore(character_id=character_id, root=self.root)
         self.workspace = MemoryWorkspace(character_id=character_id, root=self.root)
@@ -133,25 +138,62 @@ class MemorySystem:
         return self.working_context.read_recent_memory_digest(max_chars=max_chars)
 
     def sediment_once(self):
+        """Manually run one experience batch and one lifecycle decision."""
         self.experience.run_once()
         return self.lifecycle.run_once()
 
-    def maintenance_once(self, *, max_batches: int = 1):
+    def maintenance_once(self, *, max_batches: int | None = None, force: bool = False):
+        """Run one bounded memory maintenance pass.
+
+        Periodic callers leave ``force`` false. Work starts only when at least
+        ``maintenance_min_pending_events`` experience events are pending, when
+        the oldest pending event has waited ``maintenance_max_wait_seconds``,
+        or when a lifecycle journal/workspace change still needs attention.
+        Small batches therefore wait briefly but are never stranded.
+
+        ``force=True`` is the manual/debug semantic: it bypasses both the
+        accumulation and max-wait gates and drains pending experience batches
+        up to ``max_batches``. A forced pass still never skips cursors or drops
+        failed work; experience and lifecycle cursors advance only after their
+        own successful writes, so the next forced or periodic pass retries the
+        same material.
+        """
+        batches = max(1, int(max_batches if max_batches is not None else self.maintenance_max_batches))
         decisions = []
-        batches = max(1, int(max_batches or 1))
         with self._lifecycle_lock:
+            if not force and not self._maintenance_due():
+                return decisions
+            experience_updated = False
             for _ in range(batches):
+                if self.experience.pending_stats(scan_limit=1).event_count <= 0:
+                    break
                 experience_result = self.experience.run_once()
                 self.last_experience_result = {
                     "updated": bool(getattr(experience_result, "updated", False)),
                     "event_count": int(getattr(experience_result, "event_count", 0) or 0),
                     "notes": str(getattr(experience_result, "notes", "") or ""),
                 }
-                decision = self.lifecycle.run_once()
-                decisions.append(decision)
-                if not decision.remember and not decision.archive:
+                if not experience_result.updated:
                     break
+                experience_updated = True
+            if not experience_updated and not self.lifecycle.has_pending_work():
+                return decisions
+            decisions.append(self.lifecycle.run_once())
         return decisions
+
+    def _maintenance_due(self) -> bool:
+        if self.lifecycle.has_pending_work():
+            return True
+        stats = self.experience.pending_stats(scan_limit=self.maintenance_min_pending_events)
+        if stats.event_count <= 0:
+            return False
+        if stats.event_count >= self.maintenance_min_pending_events:
+            return True
+        if self.maintenance_max_wait_seconds <= 0:
+            return False
+        if stats.oldest_age_seconds is None:
+            return True
+        return stats.oldest_age_seconds >= self.maintenance_max_wait_seconds
 
     def set_lifecycle_llm(self, llm_call) -> None:
         self.experience.llm_call = llm_call
@@ -196,26 +238,15 @@ class MemorySystem:
         self._lifecycle_wake.set()
 
     def _run_lifecycle_worker(self, *, interval_seconds: float, max_batches_per_wake: int) -> None:
+        wait_seconds = max(1.0, float(interval_seconds or 1.0))
+        if self.maintenance_max_wait_seconds > 0:
+            wait_seconds = min(wait_seconds, max(1.0, self.maintenance_max_wait_seconds))
         while not self._lifecycle_stop.is_set():
-            self._lifecycle_wake.wait(timeout=interval_seconds)
+            self._lifecycle_wake.wait(timeout=wait_seconds)
             self._lifecycle_wake.clear()
             if self._lifecycle_stop.is_set():
                 break
-            for _ in range(max_batches_per_wake):
-                if self._lifecycle_stop.is_set():
-                    break
-                with self._lifecycle_lock:
-                    try:
-                        experience_result = self.experience.run_once()
-                        self.last_experience_result = {
-                            "updated": bool(getattr(experience_result, "updated", False)),
-                            "event_count": int(getattr(experience_result, "event_count", 0) or 0),
-                            "notes": str(getattr(experience_result, "notes", "") or ""),
-                        }
-                        decision = self.lifecycle.run_once()
-                    except Exception as exc:
-                        logger.warning("memory lifecycle worker failed: %s", exc)
-                        break
-                if not decision.remember and not decision.archive:
-                    break
-                time.sleep(0.05)
+            try:
+                self.maintenance_once(max_batches=max_batches_per_wake)
+            except Exception as exc:
+                logger.warning("memory lifecycle worker failed: %s", exc)

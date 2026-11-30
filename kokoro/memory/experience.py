@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from kokoro.memory.models import now_iso
 from kokoro.prompt.templates import load_template
@@ -21,6 +21,15 @@ class MemoryExperienceResult:
     updated: bool = False
     event_count: int = 0
     notes: str = ""
+
+
+@dataclass
+class MemoryExperiencePendingStats:
+    """Cheap cursor-relative view used to schedule maintenance."""
+
+    event_count: int = 0
+    oldest_timestamp: str = ""
+    oldest_age_seconds: float | None = None
 
 
 class MemoryExperienceWorker:
@@ -38,8 +47,6 @@ class MemoryExperienceWorker:
         llm_call: LlmCall | None = None,
         batch_size: int = 8,
         max_chars: int = 2500,
-        catch_up_max_age_seconds: float = 3600.0,
-        catch_up_tail_events: int = 64,
     ) -> None:
         self.memory_system = memory_system
         self.character_id = str(getattr(memory_system, "character_id", "") or "")
@@ -47,8 +54,6 @@ class MemoryExperienceWorker:
         self.llm_call = llm_call
         self.batch_size = max(1, int(batch_size))
         self.max_chars = max(1000, int(max_chars))
-        self.catch_up_max_age_seconds = max(0.0, float(catch_up_max_age_seconds))
-        self.catch_up_tail_events = max(1, int(catch_up_tail_events))
         self.path = self.root / "characters" / self.character_id / "memory"
         self.path.mkdir(parents=True, exist_ok=True)
         self.cursor_path = self.path / "workspace" / "experience_cursor.json"
@@ -69,14 +74,40 @@ class MemoryExperienceWorker:
         return MemoryExperienceResult(updated=True, event_count=len(events), notes="workspace updated")
 
     def _next_events(self) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        total_chars = 0
+        for event in self._pending_events():
+            result.append(event)
+            total_chars += len(str(event.get("content") or ""))
+            if len(result) >= self.batch_size or total_chars >= self.max_chars:
+                break
+        return result
+
+    def pending_stats(self, *, scan_limit: int = 64) -> MemoryExperiencePendingStats:
+        """Count pending experience events without consuming the cursor.
+
+        ``scan_limit`` bounds the scan for scheduling checks. The oldest
+        pending event is always the first one, so its age remains accurate.
+        """
+        limit = max(1, int(scan_limit or 1))
+        count = 0
+        oldest_timestamp = ""
+        for event in self._pending_events():
+            if not oldest_timestamp:
+                oldest_timestamp = str(event.get("timestamp") or "")
+            count += 1
+            if count >= limit:
+                break
+        return MemoryExperiencePendingStats(
+            event_count=count,
+            oldest_timestamp=oldest_timestamp,
+            oldest_age_seconds=_age_seconds(oldest_timestamp),
+        )
+
+    def _pending_events(self) -> Iterator[dict[str, Any]]:
         event_log = getattr(self.memory_system, "event_log", None)
         event_path = Path(getattr(event_log, "path", self.path / "events"))
         cursor = self._read_cursor()
-        catch_up = self._recent_tail_if_backlog_is_stale(event_path, cursor)
-        if catch_up:
-            return catch_up
-        result: list[dict[str, Any]] = []
-        total_chars = 0
         for file_path in sorted(event_path.glob("*.jsonl")):
             if file_path.name < cursor.get("file", ""):
                 continue
@@ -97,78 +128,7 @@ class MemoryExperienceWorker:
                     continue
                 event["_cursor_file"] = file_path.name
                 event["_cursor_line"] = index
-                result.append(event)
-                total_chars += len(content)
-                if len(result) >= self.batch_size or total_chars >= self.max_chars:
-                    return result
-        return result
-
-    def _recent_tail_if_backlog_is_stale(self, event_path: Path, cursor: dict[str, Any]) -> list[dict[str, Any]]:
-        if self.catch_up_max_age_seconds <= 0:
-            return []
-        files = sorted(event_path.glob("*.jsonl"))
-        if not files:
-            return []
-        first_pending = self._first_pending_event(files, cursor)
-        if not first_pending:
-            return []
-        first_time = _parse_time(first_pending.get("timestamp"))
-        if first_time is None:
-            return []
-        age = (datetime.now(first_time.tzinfo) - first_time).total_seconds()
-        if age <= self.catch_up_max_age_seconds:
-            return []
-        return self._tail_events(files[-1])
-
-    def _first_pending_event(self, files: list[Path], cursor: dict[str, Any]) -> dict[str, Any] | None:
-        for file_path in files:
-            if file_path.name < cursor.get("file", ""):
-                continue
-            try:
-                lines = file_path.read_text(encoding="utf-8").splitlines()
-            except OSError:
-                continue
-            start_line = int(cursor.get("line", 0) or 0) if file_path.name == cursor.get("file") else 0
-            for index, line in enumerate(lines[start_line:], start=start_line + 1):
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if str(event.get("memory_policy") or "experience") != "experience":
-                    continue
-                content = str(event.get("content") or "").strip()
-                if not content:
-                    continue
-                event["_cursor_file"] = file_path.name
-                event["_cursor_line"] = index
-                return event
-        return None
-
-    def _tail_events(self, file_path: Path) -> list[dict[str, Any]]:
-        try:
-            lines = file_path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return []
-        result: list[dict[str, Any]] = []
-        total_chars = 0
-        start = max(0, len(lines) - max(self.catch_up_tail_events, self.batch_size))
-        for index, line in enumerate(lines[start:], start=start + 1):
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if str(event.get("memory_policy") or "experience") != "experience":
-                continue
-            content = str(event.get("content") or "").strip()
-            if not content:
-                continue
-            event["_cursor_file"] = file_path.name
-            event["_cursor_line"] = index
-            result.append(event)
-            total_chars += len(content)
-            if len(result) >= self.batch_size or total_chars >= self.max_chars:
-                break
-        return result
+                yield event
 
     def _update_workspace(self, events: list[dict[str, Any]]) -> bool:
         workspace = getattr(self.memory_system, "workspace", None)
@@ -280,10 +240,12 @@ def _fallback_event_digest(events: list[dict[str, Any]]) -> str:
     for event in events[-4:]:
         source = str(event.get("source") or "").strip()
         event_type = str(event.get("type") or "").strip()
+        event_id = str(event.get("event_id") or "").strip()
         content = _strip_transport_noise(str(event.get("content") or ""))
         if not content:
             continue
-        parts.append(f"{source}/{event_type}: {content}")
+        prefix = f"- {event_id} " if event_id else ""
+        parts.append(f"{prefix}{source}/{event_type}: {content}")
     return "\n".join(parts)[-1200:]
 
 
@@ -305,3 +267,10 @@ def _parse_time(value: object) -> datetime | None:
         return datetime.fromisoformat(text)
     except ValueError:
         return None
+
+
+def _age_seconds(value: object) -> float | None:
+    parsed = _parse_time(value)
+    if parsed is None:
+        return None
+    return max(0.0, (datetime.now(parsed.tzinfo) - parsed).total_seconds())

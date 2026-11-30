@@ -96,10 +96,19 @@ class ChatSession:
                 reset_on_start=bool(section.get("reset_on_start", True)),
             )
         if self.memory_system is None:
+            from kokoro.core import config as _cfg
+            maintenance_section = _cfg.life_runtime_config()
             self.memory_system = create_memory_system(
                 character_id=self.character_id,
                 root=_PROJECT_ROOT,
                 vector_backend=self.memory_backend,
+                maintenance_min_pending_events=int(
+                    maintenance_section.get("memory_maintenance_min_pending_events", 8)
+                ),
+                maintenance_max_wait_seconds=float(
+                    maintenance_section.get("memory_maintenance_max_wait_seconds", 120.0)
+                ),
+                maintenance_max_batches=int(maintenance_section.get("memory_maintenance_max_batches", 3)),
             )
         if self.memory_events is None:
             self.memory_events = MemoryEventStore(

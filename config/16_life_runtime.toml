@@ -25,6 +25,24 @@ batch_max_chars = 4000
 # Max compressed context chars retained per character.
 context_max_chars = 8000
 
+# Small-batch context compaction. A tick only asks the LLM to compact when the
+# uncompressed live timeline reaches one of these thresholds, or when the
+# oldest uncompressed material has waited this long. 0 disables one trigger;
+# leaving all three at 0 keeps the old "compact on every tick" behavior.
+# While compaction is deferred, the tick still sees a bounded tail of the live
+# timeline instead of a forced compaction.
+context_compact_min_chars = 600
+context_compact_min_events = 4
+context_compact_max_wait_seconds = 45.0
+
+# Max chars of still-uncompressed live material shown while compaction waits.
+# The tail is composed for that tick only and never written back to disk.
+context_compact_realtime_max_chars = 1200
+
+# Backoff before retrying after a failed compaction attempt. The uncompressed
+# material stays visible through the realtime tail meanwhile.
+context_compact_retry_seconds = 20.0
+
 # Max completion tokens for one life tick.
 tick_max_tokens = 640
 
@@ -64,6 +82,14 @@ max_tick_seconds = 8.0
 memory_core_inline = false
 memory_core_wake_seconds = 20.0
 
+# Periodic memory maintenance is scheduled by accumulation or max wait.
+# Experience events below the accumulation count stay pending until the oldest
+# one has waited memory_maintenance_max_wait_seconds, so small batches are not
+# stranded. Manual/debug runs can still bypass both gates with force=True.
+memory_maintenance_min_pending_events = 8
+memory_maintenance_max_wait_seconds = 120.0
+memory_maintenance_max_batches = 3
+
 # Tool selection sees a compact capability catalog. Tool-specific prepare and
 # after prompts still own detailed behavior.
 tool_select_capability_max_chars = 2600
@@ -86,6 +112,24 @@ api_style = "auto"
 base_url = ""
 temperature = 0.4
 timeout = 20
+
+# Calls run on two isolated lanes per upstream endpoint: foreground (life tick,
+# tool select, tool prepare/after) and maintenance (context compaction, memory
+# digestion). Foreground always has exactly one worker, so live thinking and
+# tool select stay ordered. Maintenance is bounded by this value; 1 means one
+# background worker, i.e. at most two concurrent requests to the same upstream.
+# A slow background call can therefore never occupy the only foreground worker.
+maintenance_concurrency = 1
+
+# Optional dedicated maintenance endpoint for non-DeepSeek auxiliary models.
+# Empty base_url/api_style reuse the local endpoint above. An empty
+# auxiliary_api_key sends no Authorization header to a distinct auxiliary
+# endpoint instead of forwarding the primary key; the same base_url still
+# reuses the primary key. DeepSeek-prefixed models always go through the
+# DeepSeek route, whatever is set here.
+auxiliary_base_url = ""
+auxiliary_api_style = ""
+auxiliary_api_key = ""
 
 [life_runtime.debug_cli]
 # Defaults for `python cli.py --life-debug --character lerwa`.

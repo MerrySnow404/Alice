@@ -105,12 +105,15 @@
 
 ### 本地模型优先队列
 
-`LocalThinking` 提供本地模型调用队列，按调用类型排序。这里的排序只服务流速：life tick 高于压缩和记忆维护，避免低优先级后台整理长期阻塞主意识现场。它不做抢占，也不替 LLM 判断语义重要性。
+`LocalThinking` 按实际上游 endpoint 分两条通道排队：`foreground`（life tick、tool select、工具 prepare/after）和 `maintenance`（上下文压缩、记忆沉淀）。排序只服务流速：同一通道内 life tick 高于工具步骤、压缩高于记忆维护；通道之间的隔离才是关键——主辅模型即使都指向同一个 OpenCode/DeepSeek 端点，慢的后台压缩或记忆长调用也只占维护 worker，不会占住前台唯一的 worker。前台固定一个 worker 保证现场有序，维护并发由 `maintenance_concurrency` 限制，同一端点总并发为 `1 + maintenance_concurrency`。`life_tool_select` 属于前台关键路径：固定 `primary_model`、foreground 通道、优先级 1，不会被维护通道挡住。worker 内产生的嵌套调用改为内联执行，避免等自己造成生命周期自锁。它不做抢占，也不替 LLM 判断语义重要性。
 
 代码证据：
 
 - `kokoro/life/local_thinking.py`
-- `tests/test_life_runtime.py::test_local_thinking_priority_queue_runs_life_tick_before_memory`
+- `tests/test_local_thinking_endpoints.py::LocalThinkingLaneTests::test_same_endpoint_slow_maintenance_does_not_block_foreground`
+- `tests/test_local_thinking_endpoints.py::LocalThinkingLaneTests::test_tool_select_uses_foreground_lane_and_primary_model`
+- `tests/test_local_thinking_endpoints.py::LocalThinkingLaneTests::test_nested_call_from_worker_runs_inline_instead_of_deadlocking`
+- `tests/test_life_runtime.py::test_local_thinking_priority_queue_runs_life_tick_before_low_priority_call`
 
 ## 当前仍需继续验证
 

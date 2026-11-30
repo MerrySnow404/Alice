@@ -274,6 +274,19 @@ def main(args: argparse.Namespace | None = None) -> int:
         "batch_max_events": 16,
         "batch_max_chars": 12000,
         "context_max_chars": 60000,
+        "context_compact_min_chars": max(0, int(life_config.get("context_compact_min_chars", 600) or 0)),
+        "context_compact_min_events": max(0, int(life_config.get("context_compact_min_events", 4) or 0)),
+        "context_compact_max_wait_seconds": max(
+            0.0,
+            float(life_config.get("context_compact_max_wait_seconds", 45.0) or 0.0),
+        ),
+        "context_compact_realtime_max_chars": int(
+            life_config.get("context_compact_realtime_max_chars", 1200) or 1200
+        ),
+        "context_compact_retry_seconds": max(
+            0.0,
+            float(life_config.get("context_compact_retry_seconds", 20.0) or 0.0),
+        ),
         "memory_fragment_max_chars": 12000,
         "tool_results_fragment_max_chars": 8000,
         "tick_max_tokens": 640,
@@ -284,12 +297,14 @@ def main(args: argparse.Namespace | None = None) -> int:
         "memory_core_batches_per_tick": 2,
         "memory_experience_batch_size": 32,
         "memory_experience_max_chars": 12000,
-        "memory_experience_catch_up_max_age_seconds": 1800.0,
-        "memory_experience_catch_up_tail_events": 96,
         "local_thinking": {
             "enabled": True,
             "primary_model": str(local_config.get("primary_model") or local_config.get("model") or ""),
             "auxiliary_model": str(local_config.get("auxiliary_model") or local_config.get("local_model") or ""),
+            "maintenance_concurrency": int(local_config.get("maintenance_concurrency", 1) or 1),
+            "auxiliary_base_url": str(local_config.get("auxiliary_base_url") or ""),
+            "auxiliary_api_style": str(local_config.get("auxiliary_api_style") or ""),
+            "auxiliary_api_key": str(local_config.get("auxiliary_api_key") or ""),
             **({"primary_model": args.llm_model} if args.llm_model else {}),
             **({"base_url": args.llm_url} if args.llm_url else {}),
             **({"api_style": args.api_style} if args.api_style else {}),
@@ -304,6 +319,13 @@ def main(args: argparse.Namespace | None = None) -> int:
         character_id=args.character,
         root=ROOT,
         vector_backend=backend,
+        maintenance_min_pending_events=int(
+            life_config.get("memory_maintenance_min_pending_events", 8) or 8
+        ),
+        maintenance_max_wait_seconds=float(
+            life_config.get("memory_maintenance_max_wait_seconds", 120.0) or 120.0
+        ),
+        maintenance_max_batches=int(life_config.get("memory_maintenance_max_batches", 3) or 3),
     )
     _write_memory_snapshot(memory_system, memory_user_id, out_dir / "memory_before.json")
     session = chat_session.ChatSession(

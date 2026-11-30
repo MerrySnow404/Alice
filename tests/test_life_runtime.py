@@ -432,6 +432,35 @@ class LifeRuntimeTests(unittest.TestCase):
         self.assertIn("memory_core_cycle", event_types)
         self.assertGreaterEqual(memory.maintenance_calls, 1)
 
+    def test_life_runtime_lifecycle_worker_uses_configured_maintenance_batches(self) -> None:
+        class RecordingLifecycleMemory:
+            inline_maintenance_enabled = False
+
+            def __init__(self) -> None:
+                self.starts: list[tuple[float, int]] = []
+
+            def start_lifecycle_worker(self, *, interval_seconds, max_batches_per_wake) -> None:
+                self.starts.append((float(interval_seconds), int(max_batches_per_wake)))
+
+        session = DummySession()
+        memory = RecordingLifecycleMemory()
+        session.memory_system = memory
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = LifeRuntime(
+                session=session,
+                section={
+                    "enabled": True,
+                    "local_thinking": {"enabled": True},
+                    "memory_maintenance_max_batches": 3,
+                },
+                llm=FakeLlm(json.dumps({"thinking_intensity": 20})),
+                root=Path(tmp),
+            )
+            with mock.patch.object(life_runtime_mod.threading, "Thread"):
+                runtime.start()
+
+        self.assertEqual(memory.starts, [(300.0, 3)])
+
     def test_life_runtime_prompt_trace_writes_llm_parse_and_tool_plan(self) -> None:
         tick = json.dumps(
             {
@@ -575,6 +604,67 @@ class LifeRuntimeTests(unittest.TestCase):
 
         functions = [call[1]["function"] for call in llm.calls]
         self.assertEqual(functions, ["life_tick"])
+
+    def test_life_runtime_defers_compaction_under_threshold_but_keeps_realtime_material(self) -> None:
+        response = json.dumps({"thinking_intensity": 40, "notes": "keep the thread moving"})
+        session = DummySession()
+        llm = FakeLlm(response)
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = LifeRuntime(
+                session=session,
+                section={
+                    "enabled": True,
+                    "local_thinking": {"enabled": True},
+                    "context_compact_min_chars": 5000,
+                    "context_compact_min_events": 50,
+                    "context_compact_max_wait_seconds": 600.0,
+                    "context_compact_realtime_max_chars": 600,
+                },
+                llm=llm,
+                root=Path(tmp),
+            )
+            runtime.submit(input_events.build_text_event("first uncompacted event", source="debug"))
+            runtime.tick_once()
+            runtime.submit(input_events.build_text_event("second live event", source="debug"))
+            runtime.tick_once()
+            prompt_text = "\n".join(str(message.get("content", "")) for message in llm.calls[-1][0])
+            live_after = (runtime.compactor.path / "live_timeline.txt").read_text(encoding="utf-8")
+
+        functions = [call[1]["function"] for call in llm.calls]
+        self.assertEqual(functions, ["life_tick", "life_tick"])
+        digest_section = prompt_text.split('<life_context source="recent_digest"', 1)[-1].split("</life_context>", 1)[0]
+        self.assertIn("[uncompressed live tail]", digest_section)
+        self.assertIn("first uncompacted event", digest_section)
+        self.assertNotIn("second live event", digest_section)
+        self.assertIn("first uncompacted event", live_after)
+        self.assertIn("second live event", live_after)
+
+    def test_life_runtime_compacts_once_threshold_is_reached(self) -> None:
+        response = json.dumps({"thinking_intensity": 40, "notes": "digest the batch"})
+        session = DummySession()
+        llm = FakeLlm(["compacted digest", response])
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = LifeRuntime(
+                session=session,
+                section={
+                    "enabled": True,
+                    "local_thinking": {"enabled": True},
+                    "context_compact_min_chars": 20,
+                    "context_compact_min_events": 0,
+                    "context_compact_max_wait_seconds": 0.0,
+                },
+                llm=llm,
+                root=Path(tmp),
+            )
+            runtime.submit(input_events.build_text_event("an event long enough to cross 20 chars", source="debug"))
+            runtime.tick_once()
+            live_after = (runtime.compactor.path / "live_timeline.txt").read_text(encoding="utf-8")
+            digest_after = runtime.compactor.recent_digest()
+
+        functions = [call[1]["function"] for call in llm.calls]
+        self.assertEqual(functions, ["life_context_compact", "life_tick"])
+        self.assertEqual(live_after.strip(), "")
+        self.assertEqual(digest_after.strip(), "compacted digest")
 
     def test_life_runtime_uses_smaller_foreground_tick_budget(self) -> None:
         response = json.dumps({"thinking_intensity": 40, "notes": "short live response path"})
@@ -1159,7 +1249,7 @@ class LifeRuntimeTests(unittest.TestCase):
         )
         calls = []
 
-        def fake_post(url, payload, *, timeout):
+        def fake_post(url, payload, *, timeout, api_key=None):
             calls.append((url, payload, timeout))
             return {"choices": [{"message": {"content": "ok"}}]}
 
@@ -1182,7 +1272,7 @@ class LifeRuntimeTests(unittest.TestCase):
         )
         calls = []
 
-        def fake_post(url, payload, *, timeout):
+        def fake_post(url, payload, *, timeout, api_key=None):
             calls.append(url)
             if url.endswith("/api/chat"):
                 raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
@@ -1209,7 +1299,7 @@ class LifeRuntimeTests(unittest.TestCase):
         self.assertEqual(thinker._model_for_function("life_context_compact"), "deepseek-v4.1-pro")
         self.assertEqual(thinker._model_for_function("memory_experience_workspace"), "deepseek-v4.1-pro")
 
-    def test_local_thinking_priority_queue_runs_life_tick_before_memory(self) -> None:
+    def test_local_thinking_priority_queue_runs_life_tick_before_low_priority_call(self) -> None:
         thinker = LocalThinking(
             {
                 "enabled": True,
@@ -1221,6 +1311,7 @@ class LifeRuntimeTests(unittest.TestCase):
         executed = []
         original_ensure_worker = thinker._ensure_worker
         thinker._ensure_worker = lambda: None
+        lane = thinker._lane_state_for("life_tick")
 
         def fake_chat_now(messages, options):
             function = options["function"]
@@ -1230,26 +1321,29 @@ class LifeRuntimeTests(unittest.TestCase):
         thinker._chat_now = fake_chat_now
         results = {}
         low = threading.Thread(
-            target=lambda: results.update(memory=thinker.chat([], {"function": "memory_lifecycle"})),
+            target=lambda: results.update(digest=thinker.chat([], {"function": "search_web_after_digest"})),
             daemon=True,
         )
+        low.start()
+        deadline = time.monotonic() + 1.0
+        while lane.queue.qsize() < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
         high = threading.Thread(
             target=lambda: results.update(life=thinker.chat([], {"function": "life_tick"})),
             daemon=True,
         )
-        low.start()
         high.start()
         deadline = time.monotonic() + 1.0
-        while thinker._queue.qsize() < 2 and time.monotonic() < deadline:
+        while lane.queue.qsize() < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
         thinker._ensure_worker = original_ensure_worker
         thinker._ensure_worker()
         low.join(timeout=1.0)
         high.join(timeout=1.0)
 
-        self.assertEqual(executed[:2], ["life_tick", "memory_lifecycle"])
+        self.assertEqual(executed[:2], ["life_tick", "search_web_after_digest"])
         self.assertEqual(results["life"], "done:life_tick")
-        self.assertEqual(results["memory"], "done:memory_lifecycle")
+        self.assertEqual(results["digest"], "done:search_web_after_digest")
 
     def test_local_thinking_coalesces_stale_memory_calls(self) -> None:
         thinker = LocalThinking(
@@ -1263,6 +1357,7 @@ class LifeRuntimeTests(unittest.TestCase):
         executed = []
         original_ensure_worker = thinker._ensure_worker
         thinker._ensure_worker = lambda: None
+        lane = thinker._lane_state_for("memory_experience_workspace")
 
         def fake_chat_now(messages, options):
             function = options["function"]
@@ -1282,11 +1377,11 @@ class LifeRuntimeTests(unittest.TestCase):
         )
         first.start()
         deadline = time.monotonic() + 1.0
-        while thinker._queue.qsize() < 1 and time.monotonic() < deadline:
+        while lane.queue.qsize() < 1 and time.monotonic() < deadline:
             time.sleep(0.01)
         second.start()
         deadline = time.monotonic() + 1.0
-        while thinker._queue.qsize() < 2 and time.monotonic() < deadline:
+        while lane.queue.qsize() < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
         first.join(timeout=1.0)
         thinker._ensure_worker = original_ensure_worker

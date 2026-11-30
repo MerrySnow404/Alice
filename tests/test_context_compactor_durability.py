@@ -2,14 +2,32 @@ from __future__ import annotations
 
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
-from kokoro.life.context_compactor import ContextCompactor
+from kokoro.life.context_compactor import REALTIME_DIGEST_MARKER, ContextCompactor
 
 
 def _compactor(tmp: str, *, max_chars: int = 2000) -> ContextCompactor:
     return ContextCompactor(character_id="test_role", root=Path(tmp), llm_call=None, max_chars=max_chars)
+
+
+def _threshold_compactor(tmp: str, *, llm_call=None, **kwargs) -> ContextCompactor:
+    settings = {
+        "compact_min_chars": 500,
+        "compact_min_events": 8,
+        "compact_max_wait_seconds": 600.0,
+        "compact_realtime_max_chars": 200,
+    }
+    settings.update(kwargs)
+    return ContextCompactor(
+        character_id="test_role",
+        root=Path(tmp),
+        llm_call=llm_call,
+        max_chars=int(settings.pop("max_chars", 2000)),
+        **settings,
+    )
 
 
 class ContextCompactorDurabilityTests(unittest.TestCase):
@@ -194,6 +212,322 @@ class ContextCompactorDurabilityTests(unittest.TestCase):
             for index in range(writers):
                 for item in range(per_writer):
                     self.assertIn(f"tool-{index}-{item}", digest)
+
+class ContextCompactionThresholdTests(unittest.TestCase):
+    def test_below_threshold_defers_and_keeps_bounded_realtime_material(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[dict] = []
+
+            def llm_call(messages, options):
+                calls.append(dict(options or {}))
+                return "compacted digest"
+
+            compactor = _threshold_compactor(tmp, llm_call=llm_call)
+            (compactor.path / "recent_digest.txt").write_text("previous digest\n", encoding="utf-8")
+
+            compactor.append_live("small event one")
+            outcome = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+
+            self.assertTrue(outcome.deferred)
+            self.assertFalse(outcome.compacted)
+            self.assertEqual(outcome.reason, "below_threshold")
+            self.assertEqual(calls, [])
+            self.assertIn("previous digest", outcome.digest)
+            self.assertIn("small event one", outcome.digest)
+            self.assertIn(REALTIME_DIGEST_MARKER, outcome.digest)
+            self.assertEqual(outcome.digest.count("small event one"), 1)
+            live = (compactor.path / "live_timeline.txt").read_text(encoding="utf-8")
+            self.assertIn("small event one", live)
+            self.assertEqual(compactor.recent_digest().strip(), "previous digest")
+
+    def test_deferred_realtime_material_stays_bounded_by_max_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            compactor = _threshold_compactor(
+                tmp,
+                max_chars=300,
+                compact_min_chars=5000,
+                compact_min_events=50,
+                compact_realtime_max_chars=120,
+            )
+            (compactor.path / "recent_digest.txt").write_text("d" * 250 + "\n", encoding="utf-8")
+            compactor.append_live("head_" + ("x" * 900) + "_tail")
+
+            outcome = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+
+            self.assertTrue(outcome.deferred)
+            self.assertLessEqual(len(outcome.digest), 300)
+            self.assertIn("_tail", outcome.digest)
+            self.assertNotIn("head_", outcome.digest)
+
+    def test_threshold_chars_triggers_compaction_and_clears_live(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            attempts: list[dict] = []
+
+            def llm_call(messages, options):
+                attempts.append(dict(options or {}))
+                return "compacted digest"
+
+            compactor = _threshold_compactor(
+                tmp,
+                llm_call=llm_call,
+                compact_min_chars=50,
+                compact_min_events=100,
+            )
+            compactor.append_live("x" * 80)
+
+            outcome = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+
+            self.assertTrue(outcome.compacted)
+            self.assertFalse(outcome.deferred)
+            self.assertEqual(outcome.digest.strip(), "compacted digest")
+            self.assertEqual(len(attempts), 1)
+            live = (compactor.path / "live_timeline.txt").read_text(encoding="utf-8")
+            self.assertEqual(live.strip(), "")
+
+    def test_threshold_events_triggers_compaction_for_small_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            attempts: list[dict] = []
+
+            def llm_call(messages, options):
+                attempts.append(dict(options or {}))
+                return "compacted digest"
+
+            compactor = _threshold_compactor(
+                tmp,
+                llm_call=llm_call,
+                compact_min_chars=10000,
+                compact_min_events=3,
+            )
+            for index in range(2):
+                compactor.append_live(f"tiny-{index}")
+            deferred = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+            self.assertEqual(deferred.reason, "below_threshold")
+
+            compactor.append_live("tiny-2")
+            outcome = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+
+            self.assertTrue(outcome.compacted)
+            self.assertEqual(len(attempts), 1)
+
+    def test_event_threshold_counts_input_blocks_not_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            attempts: list[dict] = []
+
+            def llm_call(messages, options):
+                attempts.append(dict(options or {}))
+                return "compacted digest"
+
+            compactor = _threshold_compactor(
+                tmp,
+                llm_call=llm_call,
+                compact_min_chars=10000,
+                compact_min_events=2,
+            )
+            block = (
+                '<input_event seq="{seq}" type="text" source="debug" timestamp="t" age="0s">\n'
+                "content {seq}\n"
+                "</input_event>"
+            )
+            compactor.append_live(block.format(seq=1))
+            first = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+
+            self.assertTrue(first.deferred)
+            self.assertEqual(first.live_events, 1)
+            self.assertEqual(attempts, [])
+
+            compactor.append_live(block.format(seq=2))
+            second = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+
+            self.assertTrue(second.compacted)
+            self.assertEqual(second.live_events, 2)
+            self.assertEqual(len(attempts), 1)
+
+    def test_deferred_tail_drops_input_event_blocks_already_in_batch(self) -> None:
+        block = (
+            '<input_event seq="{seq}" type="text" source="debug" timestamp="t" age="{age}">\n'
+            "content {seq}\n"
+            "</input_event>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            compactor = _threshold_compactor(tmp, compact_min_events=50, compact_realtime_max_chars=4000)
+            compactor.append_live(block.format(seq=1, age="0s"))
+            compactor.append_live(block.format(seq=2, age="0s"))
+
+            outcome = compactor.maybe_compact_once(
+                time_context="Runtime elapsed: 10s",
+                inner_stream="",
+                covered_text=block.format(seq=2, age="3s"),
+            )
+
+            self.assertTrue(outcome.deferred)
+            self.assertIn("content 1", outcome.digest)
+            self.assertNotIn("content 2", outcome.digest)
+
+    def test_max_wait_forces_compaction_for_small_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            attempts: list[dict] = []
+
+            def llm_call(messages, options):
+                attempts.append(dict(options or {}))
+                return "compacted digest"
+
+            compactor = _threshold_compactor(
+                tmp,
+                llm_call=llm_call,
+                compact_min_chars=10000,
+                compact_min_events=1000,
+                compact_max_wait_seconds=0.05,
+            )
+            compactor.append_live("tiny event")
+
+            first = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+            self.assertTrue(first.deferred)
+            self.assertIn("tiny event", first.digest)
+
+            time.sleep(0.08)
+            second = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+
+            self.assertTrue(second.compacted)
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(second.digest.strip(), "compacted digest")
+
+    def test_deferred_tail_skips_material_already_in_event_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            compactor = _threshold_compactor(tmp, compact_realtime_max_chars=500)
+            compactor.append_live("older uncompacted line")
+            compactor.append_live("newest line already in the batch")
+
+            outcome = compactor.maybe_compact_once(
+                time_context="Runtime elapsed: 10s",
+                inner_stream="",
+                covered_text="[debug] newest line already in the batch\n",
+            )
+
+            self.assertTrue(outcome.deferred)
+            self.assertIn("older uncompacted line", outcome.digest)
+            self.assertNotIn("newest line already in the batch", outcome.digest)
+
+    def test_concurrent_appends_stay_visible_while_compaction_is_deferred(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            compactor = _threshold_compactor(
+                tmp,
+                compact_min_chars=5000,
+                compact_min_events=50,
+                compact_realtime_max_chars=5000,
+            )
+            writers = 3
+            per_writer = 5
+
+            def write(index: int) -> None:
+                for item in range(per_writer):
+                    compactor.append_live(f"event-{index}-{item}")
+
+            threads = [threading.Thread(target=write, args=(index,)) for index in range(writers)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5.0)
+                self.assertFalse(thread.is_alive())
+
+            outcome = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+
+            self.assertTrue(outcome.deferred)
+            live = (compactor.path / "live_timeline.txt").read_text(encoding="utf-8")
+            for index in range(writers):
+                for item in range(per_writer):
+                    line = f"event-{index}-{item}"
+                    self.assertEqual(outcome.digest.count(line), 1)
+                    self.assertIn(line, live)
+
+    def test_failed_compaction_keeps_material_and_backs_off_before_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            attempts: list[int] = []
+
+            def llm_call(messages, options):
+                attempts.append(1)
+                raise RuntimeError("provider unavailable")
+
+            compactor = _threshold_compactor(
+                tmp,
+                llm_call=llm_call,
+                compact_min_chars=10,
+                compact_retry_seconds=60.0,
+                compact_realtime_max_chars=500,
+            )
+            (compactor.path / "recent_digest.txt").write_text("previous digest\n", encoding="utf-8")
+            compactor.append_live("event that must survive a failed compaction")
+
+            failed = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+            retried = compactor.maybe_compact_once(time_context="Runtime elapsed: 12s", inner_stream="")
+
+            self.assertFalse(failed.compacted)
+            self.assertEqual(failed.reason, "compaction_failed")
+            self.assertIn("event that must survive a failed compaction", failed.digest)
+            self.assertTrue(retried.deferred)
+            self.assertEqual(retried.reason, "retry_backoff")
+            self.assertEqual(len(attempts), 1)
+            live = (compactor.path / "live_timeline.txt").read_text(encoding="utf-8")
+            self.assertIn("event that must survive a failed compaction", live)
+            self.assertEqual(compactor.recent_digest().strip(), "previous digest")
+
+    def test_backlog_larger_than_max_chars_is_drained_in_order_without_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            seen: list[str] = []
+
+            def llm_call(messages, options):
+                seen.append("\n".join(str(message.get("content", "")) for message in messages))
+                return f"digest-{len(seen)}"
+
+            compactor = _threshold_compactor(
+                tmp,
+                llm_call=llm_call,
+                max_chars=100,
+                compact_min_chars=1,
+                compact_realtime_max_chars=200,
+            )
+            lines = [f"line-{index}-" + ("x" * 20) for index in range(6)]
+            for line in lines:
+                compactor.append_live(line)
+
+            for _ in range(10):
+                outcome = compactor.maybe_compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+                if not (compactor.path / "live_timeline.txt").read_text(encoding="utf-8").strip():
+                    break
+                self.assertTrue(outcome.compacted or outcome.deferred)
+
+            live = (compactor.path / "live_timeline.txt").read_text(encoding="utf-8")
+            self.assertEqual(live.strip(), "")
+            self.assertGreaterEqual(len(seen), 2)
+            self.assertIn("line-0-", seen[0])
+            self.assertNotIn("line-5-", seen[0])
+            self.assertIn("line-5-", seen[-1])
+            joined = "\n".join(seen)
+            for index in range(6):
+                self.assertEqual(joined.count(f"line-{index}-"), 1)
+
+    def test_forced_compact_once_ignores_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            attempts: list[dict] = []
+
+            def llm_call(messages, options):
+                attempts.append(dict(options or {}))
+                return "forced digest"
+
+            compactor = _threshold_compactor(
+                tmp,
+                llm_call=llm_call,
+                compact_min_chars=10000,
+                compact_min_events=1000,
+                compact_max_wait_seconds=10000.0,
+            )
+            compactor.append_live("tiny forced event")
+
+            digest = compactor.compact_once(time_context="Runtime elapsed: 10s", inner_stream="")
+
+            self.assertEqual(digest.strip(), "forced digest")
+            self.assertEqual(len(attempts), 1)
+            live = (compactor.path / "live_timeline.txt").read_text(encoding="utf-8")
+            self.assertEqual(live.strip(), "")
 
 
 if __name__ == "__main__":

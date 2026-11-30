@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from kokoro.memory import create_memory_system
@@ -300,6 +301,265 @@ class MemoryLifecycleDurabilityTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertFalse(worker.pending_path.exists())
             self.assertTrue(worker.cursor_path.exists())
+
+    def test_periodic_maintenance_waits_for_accumulation(self) -> None:
+        calls: list[str] = []
+
+        def llm_call(messages, options):
+            function = str(options.get("function") or "")
+            calls.append(function)
+            if function == "memory_experience_workspace":
+                return json.dumps(
+                    {
+                        "current_experience": "雪吱把积累的几条线索放在一起看。",
+                        "open_threads": "",
+                        "recent_raw_digest": "",
+                    },
+                    ensure_ascii=False,
+                )
+            return _decision_json("雪吱把积累后的线索沉淀成开放线程。")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            system = create_memory_system(
+                character_id="xuezhi",
+                root=tmp,
+                llm_call=llm_call,
+                maintenance_min_pending_events=4,
+                maintenance_max_wait_seconds=3600.0,
+            )
+            for index in range(3):
+                system.append_event(
+                    MemoryEventDraft(
+                        character_id="xuezhi",
+                        content=f"雪吱记下第 {index + 1} 条待整理线索。",
+                        source="debug_text",
+                    )
+                )
+
+            self.assertEqual(system.maintenance_once(), [])
+            self.assertEqual(calls, [])
+            self.assertFalse(system.experience.cursor_path.exists())
+
+            system.append_event(
+                MemoryEventDraft(
+                    character_id="xuezhi",
+                    content="雪吱记下第 4 条待整理线索。",
+                    source="debug_text",
+                )
+            )
+            decisions = system.maintenance_once()
+
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(calls, ["memory_experience_workspace", "memory_lifecycle"])
+            self.assertTrue(system.experience.cursor_path.exists())
+
+    def test_small_pending_batch_runs_after_max_wait(self) -> None:
+        calls: list[str] = []
+
+        def llm_call(messages, options):
+            function = str(options.get("function") or "")
+            calls.append(function)
+            if function == "memory_experience_workspace":
+                return json.dumps(
+                    {
+                        "current_experience": "雪吱把单独一条旧线索接回当前研究。",
+                        "open_threads": "",
+                        "recent_raw_digest": "",
+                    },
+                    ensure_ascii=False,
+                )
+            return _decision_json("雪吱把这条小批次线索沉淀下来。")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            system = create_memory_system(
+                character_id="xuezhi",
+                root=tmp,
+                llm_call=llm_call,
+                maintenance_min_pending_events=8,
+                maintenance_max_wait_seconds=1.0,
+            )
+            old_timestamp = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(timespec="seconds")
+            system.append_event(
+                MemoryEventDraft(
+                    character_id="xuezhi",
+                    content="雪吱留下一条等待超过最大等待时间的线索。",
+                    source="debug_text",
+                    timestamp=old_timestamp,
+                )
+            )
+
+            decisions = system.maintenance_once()
+
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(calls, ["memory_experience_workspace", "memory_lifecycle"])
+            self.assertTrue(system.experience.cursor_path.exists())
+
+    def test_forced_maintenance_bypasses_threshold_and_retries_failure(self) -> None:
+        calls: list[str] = []
+        state = {"fail": True}
+
+        def llm_call(messages, options):
+            function = str(options.get("function") or "")
+            calls.append(function)
+            if function == "memory_experience_workspace":
+                if state["fail"]:
+                    raise RuntimeError("provider unavailable")
+                return json.dumps(
+                    {
+                        "current_experience": "雪吱把重试后的线索接上。",
+                        "open_threads": "",
+                        "recent_raw_digest": "",
+                    },
+                    ensure_ascii=False,
+                )
+            return _decision_json("雪吱把重试成功的线索沉淀下来。")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            system = create_memory_system(
+                character_id="xuezhi",
+                root=tmp,
+                llm_call=llm_call,
+                maintenance_min_pending_events=8,
+                maintenance_max_wait_seconds=3600.0,
+            )
+            system.append_event(
+                MemoryEventDraft(
+                    character_id="xuezhi",
+                    content="雪吱留下一条必须重试的线索。",
+                    source="debug_text",
+                )
+            )
+
+            self.assertEqual(system.maintenance_once(force=True), [])
+            self.assertEqual(calls, ["memory_experience_workspace"])
+            self.assertFalse(system.experience.cursor_path.exists())
+            self.assertFalse(system.last_experience_result["updated"])
+            self.assertEqual(system.experience.pending_stats(scan_limit=8).event_count, 1)
+
+            state["fail"] = False
+            decisions = system.maintenance_once(force=True)
+
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(
+                calls,
+                [
+                    "memory_experience_workspace",
+                    "memory_experience_workspace",
+                    "memory_lifecycle",
+                ],
+            )
+            self.assertTrue(system.experience.cursor_path.exists())
+            self.assertEqual(system.experience.pending_stats(scan_limit=8).event_count, 0)
+
+    def test_stale_backlog_drains_from_cursor_without_tail_skip(self) -> None:
+        seen_events: list[str] = []
+
+        def llm_call(messages, options):
+            function = str(options.get("function") or "")
+            if function == "memory_experience_workspace":
+                seen_events.append(str(messages[-1]["content"]))
+                return json.dumps(
+                    {
+                        "current_experience": "雪吱从旧积压里按顺序吸收线索。",
+                        "open_threads": "",
+                        "recent_raw_digest": "",
+                    },
+                    ensure_ascii=False,
+                )
+            return _decision_json("雪吱把旧积压中的线索沉淀下来。")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            system = create_memory_system(
+                character_id="xuezhi",
+                root=tmp,
+                llm_call=llm_call,
+                maintenance_min_pending_events=1,
+                maintenance_max_wait_seconds=0.0,
+            )
+            system.experience.batch_size = 1
+            old_timestamp = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec="seconds")
+            system.append_event(
+                MemoryEventDraft(
+                    character_id="xuezhi",
+                    content="第一条旧积压线索。",
+                    source="debug_text",
+                    timestamp=old_timestamp,
+                )
+            )
+            system.append_event(
+                MemoryEventDraft(
+                    character_id="xuezhi",
+                    content="第二条旧积压线索。",
+                    source="debug_text",
+                    timestamp=old_timestamp,
+                )
+            )
+
+            system.maintenance_once(force=True, max_batches=1)
+
+            self.assertIn("第一条旧积压线索", seen_events[0])
+            self.assertNotIn("第二条旧积压线索", seen_events[0])
+            cursor = json.loads(system.experience.cursor_path.read_text(encoding="utf-8"))
+            self.assertEqual(cursor["line"], 1)
+
+            system.maintenance_once(force=True, max_batches=1)
+
+            self.assertIn("第二条旧积压线索", seen_events[1])
+            cursor = json.loads(system.experience.cursor_path.read_text(encoding="utf-8"))
+            self.assertEqual(cursor["line"], 2)
+
+    def test_forced_maintenance_drains_batches_with_single_lifecycle_round(self) -> None:
+        calls: list[str] = []
+        batches = {"count": 0}
+
+        def llm_call(messages, options):
+            function = str(options.get("function") or "")
+            calls.append(function)
+            if function == "memory_experience_workspace":
+                batches["count"] += 1
+                return json.dumps(
+                    {
+                        "current_experience": f"雪吱整理到第 {batches['count']} 批线索。",
+                        "open_threads": "",
+                        "recent_raw_digest": "",
+                    },
+                    ensure_ascii=False,
+                )
+            return _decision_json("雪吱把多批线索一起沉淀。")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            system = create_memory_system(
+                character_id="xuezhi",
+                root=tmp,
+                llm_call=llm_call,
+                maintenance_min_pending_events=8,
+                maintenance_max_wait_seconds=3600.0,
+                maintenance_max_batches=3,
+            )
+            system.experience.batch_size = 2
+            for index in range(6):
+                system.append_event(
+                    MemoryEventDraft(
+                        character_id="xuezhi",
+                        content=f"雪吱记下可合并的第 {index + 1} 条线索。",
+                        source="debug_text",
+                    )
+                )
+
+            decisions = system.maintenance_once(force=True)
+
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(
+                calls,
+                [
+                    "memory_experience_workspace",
+                    "memory_experience_workspace",
+                    "memory_experience_workspace",
+                    "memory_lifecycle",
+                ],
+            )
+            self.assertEqual(batches["count"], 3)
+            self.assertEqual(system.experience.pending_stats(scan_limit=8).event_count, 0)
 
 
 if __name__ == "__main__":

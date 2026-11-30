@@ -384,7 +384,13 @@ class MemoryLifeSystemTests(unittest.TestCase):
                 }
                 """
 
-            system = create_memory_system(character_id="xuezhi", root=tmp, llm_call=llm_call)
+            system = create_memory_system(
+                character_id="xuezhi",
+                root=tmp,
+                llm_call=llm_call,
+                maintenance_min_pending_events=1,
+                maintenance_max_wait_seconds=0.0,
+            )
             try:
                 system.start_lifecycle_worker(interval_seconds=60.0, max_batches_per_wake=2)
                 system.append_event(
