@@ -5,6 +5,23 @@ from __future__ import annotations
 from kokoro.core import input_events
 
 
+def mark_speech_input_handled(session, text: str, *, reason: str = "") -> None:
+    """Tell LifeRuntime that this speech segment has an inline reply owner.
+
+    The realtime voice path answers speech directly and later hands the same
+    words to LifeRuntime for reflection. Marking the segment keeps the
+    reflection tick from acting on input that was already answered.
+    """
+    life_runtime = getattr(session, "life_runtime", None)
+    mark = getattr(life_runtime, "mark_speech_input_handled", None)
+    if not callable(mark):
+        return
+    try:
+        mark(text, reason=reason)
+    except Exception:
+        pass
+
+
 def publish_speech_text(
     session,
     text: str,
@@ -14,6 +31,7 @@ def publish_speech_text(
     priority: input_events.InputPriority = "high",
 ) -> input_events.InputEvent | None:
     """Publish a user speech segment as an InputEvent."""
+    mark_speech_input_handled(session, text, reason=reason)
     return session.record_input_event(
         text,
         source="speech",

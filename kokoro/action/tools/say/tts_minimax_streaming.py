@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
-import re
 import threading
 import time
 from collections import deque
@@ -14,6 +14,7 @@ import sounddevice as sd
 
 from kokoro.core import config as cfg
 from kokoro.core import token_usage
+from kokoro.action.tools.say.speech_segmentation import next_segment
 from kokoro.action.tools.say.tts_minimax_config import (
     FAST_FAIL_AFTER_FAILURES,
     FAST_FAIL_RESET_SECONDS,
@@ -29,8 +30,6 @@ from kokoro.action.tools.say.tts_minimax_ws import run_ws_recv_worker
 
 logger = logging.getLogger(__name__)
 
-_SENTENCE_END = re.compile(r"[\u3002\uff01\uff1f?!\uff1b;\uff0c,\uff1a:\u3001\u2026~\-]")
-
 
 class StreamingTTS:
     """Streaming TTS with persistent WebSocket and automatic reconnect.
@@ -45,6 +44,8 @@ class StreamingTTS:
         self._speed = float(cfg.get("minimax_tts_speed", 1.0))
         self._buffer_samples = int(SAMPLE_RATE * float(cfg.get("minimax_tts_buffer_seconds", 0.3)))
         self._write_buffer_samples = int(SAMPLE_RATE * float(cfg.get("minimax_tts_write_buffer_seconds", 0.08)))
+        self._min_sentence_chars = max(1, int(cfg.get("tts_stream_sentence_min_chars", 8) or 8))
+        self._max_chunk_chars = max(1, int(cfg.get("tts_stream_chunk_chars", 28) or 28))
         self._buf: list[str] = []
         self._is_playing = False
         self._should_stop = False
@@ -206,19 +207,17 @@ class StreamingTTS:
             if not combined.strip():
                 self._buf = []
                 break
-            match = _SENTENCE_END.search(combined)
-            send_text = ""
-            rest = ""
-            if match:
-                idx = match.end()
-                sentence = combined[:idx]
-                stripped = sentence.strip()
-                if stripped:
-                    send_text = stripped
-                    rest = combined[idx:]
-
-            if not send_text:
+            ready = next_segment(
+                combined,
+                min_sentence_chars=self._min_sentence_chars,
+                max_chunk_chars=self._max_chunk_chars,
+            )
+            if ready is None:
                 break
+            send_text, rest = ready
+            if not send_text:
+                self._buf = [rest] if rest else []
+                continue
             if self._session_done or not self._ws_started.is_set():
                 if not self.prepare():
                     break

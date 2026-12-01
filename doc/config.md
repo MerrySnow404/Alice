@@ -223,6 +223,8 @@ context_compact_min_events = 4
 context_compact_max_wait_seconds = 45.0
 context_compact_realtime_max_chars = 1200
 context_compact_retry_seconds = 20.0
+inline_reply_reflection_quiet_seconds = 6.0
+inline_reply_handled_ttl_seconds = 180.0
 tick_max_tokens = 640
 idle_tick_seconds = 2.0
 memory_maintenance_min_pending_events = 8
@@ -248,6 +250,10 @@ auxiliary_api_key = ""
 `LocalThinking` 按实际上游 endpoint 分两条通道：`foreground` 走 life tick、tool select 和工具 prepare/after，固定只有一个 worker，调用在通道内仍按优先级排序；`maintenance` 走上下文压缩和记忆沉淀，worker 数由 `maintenance_concurrency` 限制（默认 1）。主辅模型即使都指向同一个 OpenCode/DeepSeek 端点，慢的后台调用也只占用维护 worker，不会把前台 worker 占死；同一端点的总并发因此是 `1 + maintenance_concurrency`。`auxiliary_base_url` 等只对非 DeepSeek 的辅助模型生效，用来给维护通道单独指定一个 OpenAI/Ollama 兼容端点；DeepSeek 前缀的模型始终走 DeepSeek 路由。`life_tool_select` 属于前台关键路径：固定用 `primary_model`、走 foreground 通道、优先级 1，不会被维护通道的压缩或记忆调用挡住。`auxiliary_base_url` 指向独立端点且 `auxiliary_api_key` 留空时，维护请求不会收到 Authorization，不会把主端点 key 转发过去；如果 `auxiliary_base_url` 与 `base_url` 相同，则仍复用主 key。
 
 `memory_maintenance_*` 控制周期记忆维护：待处理经验事件达到 `memory_maintenance_min_pending_events`，或最早事件等待到 `memory_maintenance_max_wait_seconds`，或 lifecycle 还有未应用的工作时才会运行；一次最多推进 `memory_maintenance_max_batches` 个经验批次。强制维护仍可通过 `force=True` 绕过累积和等待门槛。
+
+`inline_reply_reflection_quiet_seconds` 控制实时语音内联回复后的静默窗口（默认 6 秒）：语音通道已经直接回答过一句话后，没有新外部输入的 background tick 只做反思，不进入工具选择；窗口内出现的 `self_action` / `action_result` / `time_tick` 事件会继续延长窗口，避免生命流把自己刚说出的回声当成新输入再次行动。设为 0 关闭该窗口。
+
+`inline_reply_handled_ttl_seconds` 控制“这句话已由内联语音路径回答”的标记保留时长（默认 180 秒）：TTL 内同一句语音的重复副本会被丢弃，只由已处理语音组成的 tick 也保持 reflection-only。实际生效值是它和 `inline_reply_reflection_quiet_seconds` 的较大者。
 
 ### 回声消除 (AEC)
 

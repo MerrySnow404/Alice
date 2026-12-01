@@ -65,12 +65,24 @@ def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="KokoroMemo voice CLI")
     parser.add_argument(
         "--output-mode",
-        choices=["full", "text", "life-debug"],
+        choices=["full", "text", "life-debug", "tui"],
         default="full",
-        help="Runtime/output mode: full lifecycle, text-only, or LifeRuntime debug trace",
+        help="Runtime/output mode: full lifecycle, text-only, LifeRuntime debug trace, or terminal UI",
     )
     parser.add_argument("--text", action="store_true", help="Shortcut for --output-mode text")
     parser.add_argument("--life-debug", action="store_true", help="Shortcut for --output-mode life-debug")
+    parser.add_argument("--tui", action="store_true", help="Shortcut for --output-mode tui")
+    parser.add_argument(
+        "--tui-plain",
+        action="store_true",
+        help="TUI mode: force plain line-by-line rendering; allows piped stdin/stdout (implies --tui)",
+    )
+    parser.add_argument(
+        "--tui-page",
+        default="",
+        choices=["", "dashboard", "characters", "runtime", "config", "memory", "events", "tools", "help", "logs"],
+        help="TUI mode: initial page",
+    )
     parser.add_argument("--character", "-c", default="alice", help="Character id (default: alice)")
     parser.add_argument("--device", type=int, default=None, help="Microphone device id")
     parser.add_argument("--list-devices", action="store_true", help="List audio devices")
@@ -134,6 +146,10 @@ def get_args() -> argparse.Namespace:
         args.output_mode = "text"
     if args.life_debug:
         args.output_mode = "life-debug"
+    if args.tui:
+        args.output_mode = "tui"
+    if args.tui_plain:
+        args.output_mode = "tui"
     return args
 
 

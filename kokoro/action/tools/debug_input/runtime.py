@@ -15,6 +15,9 @@ from typing import Callable
 from kokoro.action import input_sources
 
 
+_DEBUG_SPEECH_REASON = "debug_input_speech"
+
+
 @dataclass
 class DebugInputRuntime:
     stop_event: threading.Event
@@ -214,9 +217,9 @@ def _handle_line(
     mode = str(payload.get("mode") or default_mode).strip().lower()
     text = str(payload.get("text") or payload.get("content") or "").strip()
     debug_id = str(payload.get("debug_id") or payload.get("id") or uuid.uuid4().hex[:12])
-    interrupt = bool(payload.get("interrupt", mode == "turn")) and allow_interrupt
+    interrupt = bool(payload.get("interrupt", mode in ("turn", "speech"))) and allow_interrupt
 
-    if mode not in ("turn", "event", "command"):
+    if mode not in ("turn", "event", "command", "speech"):
         _write_outbox(outbox, {"type": "debug_rejected", "debug_id": debug_id, "reason": f"unknown mode: {mode}"})
         return
     if not text and mode != "command":
@@ -235,7 +238,15 @@ def _handle_line(
         )
         return
 
-    event = input_sources.publish_debug_text(session, text, mode=mode, debug_id=debug_id, seq=seq)
+    if mode == "speech":
+        event = input_sources.publish_speech_text(
+            session,
+            text,
+            speaker=str(getattr(session, "user_name", "") or ""),
+            reason=_DEBUG_SPEECH_REASON,
+        )
+    else:
+        event = input_sources.publish_debug_text(session, text, mode=mode, debug_id=debug_id, seq=seq)
     _write_outbox(
         outbox,
         {

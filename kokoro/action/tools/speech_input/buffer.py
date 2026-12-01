@@ -10,6 +10,12 @@ from dataclasses import dataclass
 from kokoro.core import config as cfg
 
 
+_TERMINAL_TAIL = re.compile(r"(?:[。．.！!？?…‥]|[吗呢吧呀么])\s*$")
+
+_SHORT_UTTERANCE_MAX_CHARS = 4
+_SHORT_UTTERANCE_EXTRA_SECONDS = 1.2
+
+
 def merge_text(prev: str, new: str) -> str:
     prev = (prev or "").strip()
     new = (new or "").strip()
@@ -29,10 +35,12 @@ def merge_text(prev: str, new: str) -> str:
 
 
 def turn_deadline_delay(text: str) -> float:
-    stripped = (text or "").strip()
     base = cfg.stt_turn_merge_seconds()
-    if len(stripped) <= 4 and not re.search(r"[銆傦紒锛??鍚楀憿鍚у憖涔圿$", stripped):
-        return max(base, 1.2)
+    stripped = str(text or "").strip()
+    if not stripped:
+        return base
+    if len(stripped) <= _SHORT_UTTERANCE_MAX_CHARS and not _TERMINAL_TAIL.search(stripped):
+        return max(base, _SHORT_UTTERANCE_EXTRA_SECONDS)
     return base
 
 

@@ -124,6 +124,17 @@ class LifeRuntime:
         self._last_memory_core_at = 0.0
         self._tick_trace_id = ""
         self._yielded_intent_note = ""
+        self._handled_speech_lock = threading.Lock()
+        self._handled_speech: dict[str, float] = {}
+        self._handled_speech_pooled: dict[str, float] = {}
+        self._inline_reply_echo_until = 0.0
+        self._inline_reply_quiet_seconds = max(
+            0.0, float(self.section.get("inline_reply_reflection_quiet_seconds", 6.0) or 0.0)
+        )
+        self._handled_speech_ttl_seconds = max(
+            self._inline_reply_quiet_seconds,
+            float(self.section.get("inline_reply_handled_ttl_seconds", 180.0) or 180.0),
+        )
         lifecycle_debug.log(
             "life.runtime.init",
             character_id=getattr(session, "character_id", ""),
@@ -184,6 +195,8 @@ class LifeRuntime:
         lifecycle_debug.log("life.runtime.stop", wait=wait)
 
     def submit(self, event: input_events.InputEvent) -> None:
+        if self._drop_duplicate_inline_speech(event):
+            return
         self.time.mark_event(event_type=event.type)
         pooled = self.pool.add(event)
         self.compactor.append_event(event, self.pool.format_batch([pooled], max_chars=1200))
@@ -215,6 +228,18 @@ class LifeRuntime:
             return LifeTickResult(processed_events=0)
         foreground_interaction = _is_foreground_interaction_batch(batch)
         background_tick = not foreground_interaction
+        handled_speech_reflection = foreground_interaction and self._batch_is_handled_speech_reflection(batch)
+        inline_reply_quiet = (
+            background_tick
+            and self._inline_reply_quiet_active()
+            and not _batch_has_external_input(batch)
+        )
+        reflection_only = handled_speech_reflection or inline_reply_quiet
+        reflection_reason = (
+            "handled_inline_speech"
+            if handled_speech_reflection
+            else ("inline_reply_echo" if inline_reply_quiet else "")
+        )
         if background_tick and self._foreground_waiting():
             return self._yield_to_foreground(stage="pre_compact", result=LifeTickResult(processed_events=0))
         idle_thinking = force and not batch
@@ -330,14 +355,24 @@ class LifeRuntime:
                 observations=qq_private_observations,
                 thought_snippet=str(thought or "")[:800],
             )
-        action_plan = self._select_action_plan_from_data(
-            data,
-            inner_stream=inner_stream,
-            time_context=time_context,
-            digest=digest,
-            event_text=event_text,
-        )
-        selection_phase = "plan" if action_plan else ("no_plan" if action_intent else "no_intent")
+        if reflection_only:
+            action_plan = None
+            selection_phase = "reflection_only"
+            lifecycle_debug.log(
+                "life.runtime.reflection_only.skip_tool_select",
+                reason=reflection_reason,
+                processed_events=len(batch),
+                has_action_intent=bool(action_intent),
+            )
+        else:
+            action_plan = self._select_action_plan_from_data(
+                data,
+                inner_stream=inner_stream,
+                time_context=time_context,
+                digest=digest,
+                event_text=event_text,
+            )
+            selection_phase = "plan" if action_plan else ("no_plan" if action_intent else "no_intent")
         if action_plan and action_intent:
             action_plan = _attach_expression_intent(action_plan, action_intent)
         if qq_private_observations and action_intent and not action_plan:
@@ -478,6 +513,109 @@ class LifeRuntime:
 
     def _batch_window(self) -> int:
         return int(self.section.get("batch_max_events", 32) or 32)
+
+    def mark_speech_input_handled(self, text: str, *, reason: str = "") -> None:
+        """Record that the realtime voice path owns the reply to this speech.
+
+        LifeRuntime still absorbs the words as experience, but a reflection
+        tick must not act on input that has already been answered inline.
+        """
+        signature = _speech_signature(text)
+        if not signature:
+            return
+        now = time.monotonic()
+        with self._handled_speech_lock:
+            self._handled_speech[signature] = now
+            self._handled_speech_pooled.pop(signature, None)
+            if self._inline_reply_quiet_seconds > 0:
+                self._inline_reply_echo_until = max(
+                    self._inline_reply_echo_until,
+                    now + self._inline_reply_quiet_seconds,
+                )
+            self._prune_handled_speech(now)
+        lifecycle_debug.log("life.runtime.speech_input_handled", chars=len(text), reason=reason)
+
+    def is_speech_input_handled(self, text: str) -> bool:
+        signature = _speech_signature(text)
+        if not signature:
+            return False
+        now = time.monotonic()
+        with self._handled_speech_lock:
+            handled_at = self._handled_speech.get(signature)
+            if handled_at is None:
+                return False
+            if now - handled_at > self._handled_speech_ttl_seconds:
+                self._handled_speech.pop(signature, None)
+                self._handled_speech_pooled.pop(signature, None)
+                return False
+            return True
+
+    def _drop_duplicate_inline_speech(self, event: input_events.InputEvent) -> bool:
+        if event.type != "text" or event.source != "speech":
+            self._note_inline_reply_echo_event(event)
+            return False
+        signature = _speech_signature(event.content)
+        if not signature:
+            return False
+        now = time.monotonic()
+        with self._handled_speech_lock:
+            handled_at = self._handled_speech.get(signature)
+            if handled_at is None or now - handled_at > self._handled_speech_ttl_seconds:
+                self._handled_speech.pop(signature, None)
+                self._handled_speech_pooled.pop(signature, None)
+                return False
+            pooled_at = self._handled_speech_pooled.get(signature)
+            if pooled_at is not None and now - pooled_at <= self._handled_speech_ttl_seconds:
+                lifecycle_debug.log(
+                    "life.runtime.duplicate_inline_speech_dropped",
+                    chars=len(event.content),
+                )
+                return True
+            self._handled_speech_pooled[signature] = now
+            return False
+
+    def _note_inline_reply_echo_event(self, event: input_events.InputEvent) -> None:
+        if event.type not in {"self_action", "action_result", "time_tick"}:
+            return
+        if self._inline_reply_quiet_seconds <= 0:
+            return
+        now = time.monotonic()
+        with self._handled_speech_lock:
+            if now <= self._inline_reply_echo_until:
+                self._inline_reply_echo_until = max(
+                    self._inline_reply_echo_until,
+                    now + self._inline_reply_quiet_seconds,
+                )
+
+    def _inline_reply_quiet_active(self) -> bool:
+        if self._inline_reply_quiet_seconds <= 0:
+            return False
+        return time.monotonic() <= self._inline_reply_echo_until
+
+    def _batch_is_handled_speech_reflection(self, batch: list[Any]) -> bool:
+        foreground = [
+            item for item in batch or [] if _event_is_foreground(getattr(item, "event", None))
+        ]
+        if not foreground:
+            return False
+        now = time.monotonic()
+        with self._handled_speech_lock:
+            self._prune_handled_speech(now)
+            for item in foreground:
+                event = getattr(item, "event", None)
+                if event is None or event.type != "text" or event.source != "speech":
+                    return False
+                if _speech_signature(event.content) not in self._handled_speech:
+                    return False
+        return True
+
+    def _prune_handled_speech(self, now: float) -> None:
+        # Caller holds _handled_speech_lock.
+        ttl = self._handled_speech_ttl_seconds
+        stale = [key for key, at in self._handled_speech.items() if now - at > ttl]
+        for key in stale:
+            self._handled_speech.pop(key, None)
+            self._handled_speech_pooled.pop(key, None)
 
     def _yield_to_foreground(
         self,
@@ -1821,6 +1959,30 @@ def _is_foreground_interaction_batch(batch: list[Any]) -> bool:
         if event_type == "text" and priority in {"high", "urgent"}:
             return True
     return False
+
+
+def _event_is_foreground(event) -> bool:
+    if event is None:
+        return False
+    event_type = str(getattr(event, "type", "") or "")
+    priority = str(getattr(event, "priority", "") or "")
+    if event_type == "chat_environment" and priority in {"high", "urgent"}:
+        return True
+    return event_type == "text" and priority in {"high", "urgent"}
+
+
+def _batch_has_external_input(batch: list[Any]) -> bool:
+    for item in batch or []:
+        event = getattr(item, "event", item)
+        event_type = str(getattr(event, "type", "") or "")
+        if event_type in {"self_action", "action_result", "time_tick"}:
+            continue
+        return True
+    return False
+
+
+def _speech_signature(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
 
 
 def _yield_intent_note(action_intent: str) -> str:

@@ -26,11 +26,14 @@ def handle_direct_speech_turn(
     boundary_reply_for_text: Callable[[str], str],
     stt_refine_inline: bool,
     subtitle_client=None,
+    cancel_event: threading.Event | None = None,
     trace_printer: Callable[[str], None] = print,
 ) -> None:
     trace_printer(f"\n  [trace] handler_start text={len(text)}ch")
-    cancel_event = threading.Event()
-    cancel_slot[0] = cancel_event
+    owns_cancel = cancel_event is None
+    if owns_cancel:
+        cancel_event = threading.Event()
+        cancel_slot[0] = cancel_event
 
     try:
         reply = boundary_reply_for_text(text)
@@ -46,7 +49,8 @@ def handle_direct_speech_turn(
 
         command_context = screen_command_handler(text, cancel_event)
         if cancel_event.is_set():
-            cancel_slot[0] = None
+            if owns_cancel:
+                cancel_slot[0] = None
             return
 
         command_context = context_augmenter(command_context)
@@ -63,7 +67,8 @@ def handle_direct_speech_turn(
         )
         action_runtime.execute_batch(batch)
         if cancel_event.is_set():
-            cancel_slot[0] = None
+            if owns_cancel:
+                cancel_slot[0] = None
             return
         if subtitle_client:
             subtitle_client.clear()
@@ -73,7 +78,8 @@ def handle_direct_speech_turn(
         traceback.print_exc()
         machine.emit_error("handle_direct_speech_turn")
     finally:
-        cancel_slot[0] = None
+        if owns_cancel:
+            cancel_slot[0] = None
 
 
 def handle_single_direct_speech_turn(
@@ -89,6 +95,7 @@ def handle_single_direct_speech_turn(
     stt_refine_inline: bool,
     subtitle_client=None,
     tts_engine=None,
+    cancel_event: threading.Event | None = None,
     trace_printer: Callable[[str], None] = print,
 ) -> None:
     from kokoro.action.tools import observe_screen
@@ -124,6 +131,7 @@ def handle_single_direct_speech_turn(
         boundary_reply_for_text=transports.boundary_reply_for_text,
         stt_refine_inline=stt_refine_inline,
         subtitle_client=subtitle_client,
+        cancel_event=cancel_event,
         trace_printer=trace_printer,
     )
 

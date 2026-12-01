@@ -58,6 +58,8 @@ class SingleSpeechRuntime:
         self.stt_subtitle_client = stt_subtitle_client
         self.display_user = display_user
         self.printer = printer
+        self._reply_lock = threading.Lock()
+        self._active_reply_cancel: threading.Event | None = None
 
     def maybe_flush_user_turn(self, force: bool = False) -> None:
         flush_single_speech_turn(
@@ -93,6 +95,7 @@ class SingleSpeechRuntime:
     def handle_stt_pool_turn(self, pool_text: str) -> None:
         if self._life_runtime_enabled():
             from kokoro.action import input_sources
+            from kokoro.core import state_machine as sm
 
             text = str(pool_text or "").strip()
             if text:
@@ -104,6 +107,8 @@ class SingleSpeechRuntime:
                     speaker=self.session.user_name,
                     reason="stt_pool",
                 )
+                self.machine.emit(sm.SystemEvent.STT_REFINED)
+                self._run_inline_speech_reply(text)
             self._release_input_turn_to_life_runtime()
             return
         handle_stt_pool_turn(
@@ -123,6 +128,7 @@ class SingleSpeechRuntime:
     def handle_conversation(self, text: str) -> None:
         if self._life_runtime_enabled():
             self.printer(f"\n  [trace] life_runtime_input_published text={len(str(text or '').strip())}ch")
+            self._run_inline_speech_reply(text)
             self._release_input_turn_to_life_runtime()
             return
         handle_single_direct_speech_turn(
@@ -153,6 +159,56 @@ class SingleSpeechRuntime:
         )
         return self.conversation
 
+    def _run_inline_speech_reply(self, text: str) -> None:
+        if not self._speech_input_handled(text):
+            return
+        cancel_event = self._begin_reply()
+        try:
+            handle_single_direct_speech_turn(
+                text=text,
+                cancel_slot=self.cancel_slot,
+                machine=self.machine,
+                dialogue=self.dialogue,
+                action_runtime=self.action_runtime,
+                session=self.session,
+                transports=self.transports,
+                tool_enabled=self.tool_enabled,
+                stt_refine_inline=self.stt_refine_inline,
+                subtitle_client=self.subtitle_client,
+                tts_engine=self.tts_engine,
+                cancel_event=cancel_event,
+                trace_printer=self.printer,
+            )
+        finally:
+            self._end_reply(cancel_event)
+
+    def _speech_input_handled(self, text: str) -> bool:
+        life_runtime = getattr(self.session, "life_runtime", None)
+        check = getattr(life_runtime, "is_speech_input_handled", None)
+        if not callable(check):
+            return False
+        try:
+            return bool(check(text))
+        except Exception:
+            return False
+
+    def _begin_reply(self) -> threading.Event:
+        cancel_event = threading.Event()
+        with self._reply_lock:
+            previous = self._active_reply_cancel
+            self._active_reply_cancel = cancel_event
+            self.cancel_slot[0] = cancel_event
+        if previous is not None:
+            previous.set()
+        return cancel_event
+
+    def _end_reply(self, cancel_event: threading.Event) -> None:
+        with self._reply_lock:
+            if self._active_reply_cancel is cancel_event:
+                self._active_reply_cancel = None
+            if self.cancel_slot and self.cancel_slot[0] is cancel_event:
+                self.cancel_slot[0] = None
+
     def _life_runtime_enabled(self) -> bool:
         life_runtime = getattr(self.session, "life_runtime", None)
         return bool(life_runtime is not None and getattr(life_runtime, "enabled", False))
@@ -160,7 +216,6 @@ class SingleSpeechRuntime:
     def _release_input_turn_to_life_runtime(self) -> None:
         from kokoro.core import state_machine as sm
 
-        self.cancel_slot[0] = None
         if getattr(self.machine, "state", None) == sm.SystemState.THINKING:
             self.machine.emit(sm.SystemEvent.LLM_DONE)
             self.machine.set_tts_state(sm.TTSState.IDLE)

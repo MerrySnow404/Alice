@@ -111,3 +111,18 @@ def wait_for_engines(engines: dict[str, object] | list[object] | tuple[object, .
         if cancel_event and cancel_event.is_set():
             break
         time.sleep(0.05)
+
+
+def note_first_audio(engine: str, elapsed_s: float, *, source: str = "playback") -> None:
+    """Record first-audio start timing in the debug trace (timing only, no text)."""
+    from kokoro.core import lifecycle_debug
+
+    try:
+        lifecycle_debug.log(
+            "say.tts.first_audio",
+            engine=str(engine),
+            elapsed_s=round(float(elapsed_s), 3),
+            source=str(source),
+        )
+    except Exception:
+        pass

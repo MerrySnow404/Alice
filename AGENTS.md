@@ -113,6 +113,7 @@ Alice 是一个以内在叙事流为核心的本地 AI 生命体实验框架，�
 - 文本输出模式：`python cli.py --output-mode text -c <character>`
 - LifeRuntime trace 调试：`python cli.py --output-mode life-debug -c <character> --ticks 3`
 - 长时间真实 LLM 生命周期测试：`python cli.py --life-debug -c lerwa --duration-seconds 600 --real-llm`
+- 终端 UI：`python cli.py --tui -c <character>`
 - 多角色模式：`python cli.py --multi alice,penglai`
 
 兼容入口可以存在，但只能转发到 `cli.py`：
@@ -121,6 +122,18 @@ Alice 是一个以内在叙事流为核心的本地 AI 生命体实验框架，�
 - `run_multi.py` 应转发到 `python cli.py --multi ...`
 
 不要让兼容脚本维护独立参数、独立运行时组装或独立业务逻辑。新增模式时，优先扩展 `kokoro/action/cli_common.py` 的参数和 `kokoro/action/cli_runtime.py` 的分发。
+
+### TUI 入口
+
+`python cli.py --tui -c <character>`（等价 `--output-mode tui`）进入 `kokoro/tui/app.py`。TUI 只是查看和操控面，不是第二个运行时，也不是新的启动入口。
+
+- 仅在 stdin/stdout 都是交互式终端时启动；非 TTY 打印提示后退出。终端过小或缺少 ANSI 时退化为逐行 `tui>` 模式，键盘快捷键不可用，改用 `:help`、`:start` 等命令。
+- 八个页面：仪表盘、角色、运行时、配置、记忆、事件/日志、工具、帮助。`1`-`8` 切页，`Tab`/方向键循环切页，`j`/`k`、`PgUp`/`PgDn`、`Home`/`End` 滚动，`r` 刷新，`q` 退出。
+- 浏览页面只读，记忆不可修改。显式 `:set` 可在确认后保存白名单配置覆盖；调试输入通过本地 inbox 交给运行时。服务调用统一走 `kokoro.tui.services`。显式 `--tui-plain` 也支持非 TTY 的逐行输入。
+- 只有确认启动时，才通过 `RuntimeLaunchOptions` 以固定 argv 启动 `cli.py` 子进程，默认 `--output-mode full --no-stt --no-tts --no-portrait --no-screen-watch --debug-input`。角色页 Enter 会弹出启动确认，`y` 才启动；运行时页 `s` 或 `:start` 也会弹出相同确认。启动成功后自动跳到运行时页。该子进程会正常读写角色状态并使用配置中的远程服务；若运行时由本 TUI 启动，退出 TUI 时会一并停止。
+- 双击入口 `start_tui.bat` 只是 `cli.py` 的参数包装，默认 `--tui-page characters` 打开角色选择向导，不预设 `yuki`；可选参数依次为角色 id 和初始页面（`start_tui.bat <role> [page]`）。脚本不得维护独立运行时、业务逻辑或第二启动入口；缺少 Python 3.11+ 时应打印安装提示并暂停窗口。
+- 首次使用流程：默认首页是角色向导；角色页 `j`/`k` 选择，`Enter` 会打开启动确认，按 `y` 才启动并自动切到运行时页，其他键取消。`S` 或 `:start` 也可启动当前角色（仍需确认）；选中角色不等于启动，运行状态以运行时页为准。
+- 新增 TUI 能力时保持这些边界：不执行 shell 或任意命令，不把 TUI 变成第二运行时，不绕过 `kokoro.tui.services`。
 
 ## 提示词管理
 
@@ -140,6 +153,7 @@ Alice 是一个以内在叙事流为核心的本地 AI 生命体实验框架，�
 - `python cli.py --output-mode life-debug -c lerwa --ticks 3`
 - `python cli.py --life-debug -c lerwa --duration-seconds 600 --real-llm`
 - `python cli.py -c lerwa --no-stt --no-tts --debug-input --debug-run`
+- `python cli.py --tui -c lerwa`（TUI 查看并控制运行时，只读查看事件、记忆与日志）
 - `scripts/analyze_life_runtime_debug.py <run_dir>` 只负责分析已有运行记录，不作为生命体启动入口。
 
 `--debug-run` 会为单次运行创建完整记录目录，默认在 `debug_runs/<character>_<timestamp>/`。LifeRuntime debug 模式会在指定 `--out-dir` 或 `test_runs/life_runtime_debug_*` 下使用同一套记录结构。

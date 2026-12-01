@@ -33,6 +33,15 @@ _tts_worker_started = False
 _streaming_tts: Optional["StreamingTTS"] = None
 
 
+def _note_first_audio(elapsed: float) -> None:
+    try:
+        from kokoro.action.tools.say.tts import note_first_audio
+
+        note_first_audio("cartesia", elapsed)
+    except Exception:
+        pass
+
+
 def _resolve_voice(voice: str = None) -> str:
     if voice is None:
         return VOICE_PRESETS["default"]
@@ -204,7 +213,9 @@ class StreamingTTS:
                 for audio, _ in text_to_speech_stream(text, self._voice_id, 1.0):
                     if not first_audio_logged:
                         first_audio_logged = True
-                        print(f"\n  [latency] tts_first_audio {time.perf_counter() - t0:.2f}s")
+                        elapsed = time.perf_counter() - t0
+                        print(f"\n  [latency] tts_first_audio {elapsed:.2f}s")
+                        _note_first_audio(elapsed)
                     chunks.append(audio)
                     if self.on_audio_frame:
                         self.on_audio_frame(_apply_volume(audio))

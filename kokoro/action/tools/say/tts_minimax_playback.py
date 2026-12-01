@@ -10,6 +10,15 @@ import numpy as np
 from kokoro.action.tools.say.tts_minimax_oneshot import _apply_volume as apply_volume
 
 
+def _note_first_audio(elapsed: float) -> None:
+    try:
+        from kokoro.action.tools.say.tts import note_first_audio
+
+        note_first_audio("minimax", elapsed)
+    except Exception:
+        pass
+
+
 def run_play_worker(engine) -> None:
     stream = engine._stream
     if stream is None:
@@ -97,7 +106,9 @@ def run_play_worker(engine) -> None:
                 if prebuf_samples >= engine._buffer_samples:
                     if not engine._llm_to_tts_logged and engine._llm_text_started_at:
                         engine._llm_to_tts_logged = True
-                        print(f"\n  [latency] llm_to_tts {time.perf_counter() - engine._llm_text_started_at:.2f}s")
+                        elapsed = time.perf_counter() - engine._llm_text_started_at
+                        print(f"\n  [latency] llm_to_tts {elapsed:.2f}s")
+                        _note_first_audio(elapsed)
                     with engine._state_lock:
                         engine._is_playing = True
                     started = True

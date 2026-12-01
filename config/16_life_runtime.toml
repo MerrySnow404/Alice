@@ -68,6 +68,19 @@ result_merge_window_seconds = 1.0
 # Default tool timeout passed to ToolSpec execution context.
 tool_timeout = 45.0
 
+# The real-time voice path owns the first answer to an inline utterance. After
+# such an inline reply, background ticks without new external input stay
+# reflection-only for this many seconds, and self_action/action_result/time_tick
+# events inside the window keep extending it. This stops the life loop from
+# acting on its own reply echo. 0 disables the quiet window.
+inline_reply_reflection_quiet_seconds = 6.0
+
+# How long a speech segment stays marked as already answered inline. Within this
+# TTL duplicate speech events are dropped and a tick made only of handled
+# speech stays reflection-only. The effective TTL is max(this value, the quiet
+# window above).
+inline_reply_handled_ttl_seconds = 180.0
+
 # Background loop interval before the LLM has chosen a thinking_intensity.
 idle_tick_seconds = 2.0
 

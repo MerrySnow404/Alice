@@ -7,7 +7,9 @@ import threading
 import time
 
 from kokoro.action import agent_loop
+from kokoro.action.tools.say.speech_segmentation import SpeechSegmenter
 from kokoro.core import config as cfg
+from kokoro.core import lifecycle_debug
 from kokoro.core import llm_client
 
 _PAREN_STRIP_RE = re.compile(r"\s*[\uff08(][^\uff09)]*[\uff09)]\s*")
@@ -92,6 +94,8 @@ def chat_stream(
         print(f"\n  [trace] llm_request +{t0 - trace_t0:.2f}s model={model} messages={len(messages)}")
     first_token_at = 0.0
     paren_filter = ParenFilter()
+    segmenter = _segmenter_from_config() if tts_engine else None
+    speech_started = False
     cancelled = False
 
     for content in llm_client.stream_chat(
@@ -102,6 +106,9 @@ def chat_stream(
         api_key=llm_api_key,
         usage_callback=usage_callback,
     ):
+        if cancel_event and cancel_event.is_set():
+            cancelled = True
+            break
         content = paren_filter.filter(content)
         if not content:
             continue
@@ -115,17 +122,29 @@ def chat_stream(
         reply += content
         if ai_context_callback:
             ai_context_callback(reply)
-        if tts_engine:
-            tts_engine.push(content)
+        if tts_engine and segmenter is not None:
+            for segment in segmenter.feed(content):
+                tts_engine.push(segment)
+                if not speech_started:
+                    speech_started = True
+                    _log_first_segment(t0, len(segment))
         if subtitle_client:
             subtitle_client.push_text(content, mode="append")
 
     if cancel_event and cancel_event.is_set():
         cancelled = True
+    if cancelled:
         print(f"\n  [interrupt] barge-in, cancelled after {time.perf_counter() - t0:.1f}s")
     else:
         print()
     reply = strip_parens(reply)
+    if tts_engine and segmenter is not None and not cancelled:
+        tail = segmenter.flush()
+        if tail:
+            tts_engine.push(tail)
+            if not speech_started:
+                speech_started = True
+                _log_first_segment(t0, len(tail))
     if reply and tts_engine and not cancelled:
         _end_tts_sentence(tts_engine)
     if not cancelled:
@@ -140,3 +159,25 @@ def _end_tts_sentence(tts_engine: object) -> None:
         tts_engine.end_sentence(wait=False)
     except TypeError:
         tts_engine.end_sentence()
+
+
+def _segmenter_from_config() -> SpeechSegmenter:
+    try:
+        min_chars = int(cfg.get("tts_stream_sentence_min_chars", 8) or 8)
+    except (TypeError, ValueError):
+        min_chars = 8
+    try:
+        max_chars = int(cfg.get("tts_stream_chunk_chars", 28) or 28)
+    except (TypeError, ValueError):
+        max_chars = 28
+    return SpeechSegmenter(min_sentence_chars=min_chars, max_chunk_chars=max_chars)
+
+
+def _log_first_segment(t0: float, chars: int) -> None:
+    """Record when the first speakable segment reaches TTS (timing only, no text)."""
+    elapsed = time.perf_counter() - t0
+    try:
+        lifecycle_debug.log("say.tts.first_segment", elapsed_s=round(elapsed, 3), chars=int(chars))
+    except Exception:
+        pass
+    print(f"\n  [latency] tts_first_segment {elapsed:.2f}s")
